@@ -202,9 +202,39 @@ function grokClassifyToolCall(
   };
 }
 
+const grokContextSuffixPattern = /\[context=(\d+)([km])\]$/iu;
+
+export function parseGrokContextModelId(modelId: string): {
+  baseModelId: string;
+  contextWindowTokens?: number;
+} {
+  const match = grokContextSuffixPattern.exec(modelId);
+  if (match === null) {
+    return { baseModelId: modelId };
+  }
+  const digits = Number(match[1]);
+  const unit = match[2]?.toLowerCase();
+  const multiplier = unit === "k" ? 1_000 : unit === "m" ? 1_000_000 : 0;
+  const contextWindowTokens = digits * multiplier;
+  if (
+    !Number.isSafeInteger(digits) ||
+    digits <= 0 ||
+    multiplier === 0 ||
+    !Number.isSafeInteger(contextWindowTokens) ||
+    contextWindowTokens <= 0
+  ) {
+    return { baseModelId: modelId };
+  }
+  return {
+    baseModelId: modelId.slice(0, match.index),
+    contextWindowTokens,
+  };
+}
+
 const grokModelMetaSchema = z
   .object({
-    totalContextTokens: z.number().int().positive(),
+    totalContextTokens: z.number().int().positive().optional(),
+    contextWindows: z.array(z.number().int().positive()).optional(),
   })
   .passthrough();
 
@@ -212,6 +242,8 @@ const grokPromptMetaSchema = z
   .object({
     inputTokens: z.number().int().nonnegative().optional(),
     totalTokens: z.number().int().nonnegative().optional(),
+    modelId: z.string().min(1).optional(),
+    maxTokens: z.number().int().positive().optional(),
     usage: z
       .object({
         inputTokens: z.number().int().nonnegative().optional(),
@@ -242,8 +274,26 @@ const grokSessionModelsSchema = z
   })
   .passthrough();
 
+function grokAdvertisedContextWindow(
+  meta:
+    | {
+        totalContextTokens?: number;
+        contextWindows?: number[];
+      }
+    | undefined,
+): number | undefined {
+  if (meta === undefined) {
+    return undefined;
+  }
+  if (meta.totalContextTokens !== undefined) {
+    return meta.totalContextTokens;
+  }
+  return meta.contextWindows?.[0];
+}
+
 export function grokContextWindowSizeFromSessionModels(
   models: unknown,
+  selectedModelId?: string,
 ): number | undefined {
   const parsed = grokSessionModelsSchema.safeParse(models);
   if (!parsed.success) {
@@ -251,34 +301,63 @@ export function grokContextWindowSizeFromSessionModels(
   }
   const available = parsed.data.availableModels ?? [];
   const currentId = parsed.data.currentModelId;
-  const ordered = [
-    ...(currentId === undefined
-      ? []
-      : available.filter((model) => model.modelId === currentId)),
-    ...available,
-  ];
-  for (const model of ordered) {
-    if (model._meta !== undefined) {
+  const effectiveId = selectedModelId ?? currentId;
+  if (effectiveId !== undefined) {
+    const parsedId = parseGrokContextModelId(effectiveId);
+    if (parsedId.contextWindowTokens !== undefined) {
+      const listed = available.find(
+        (model) => model.modelId === parsedId.baseModelId,
+      );
+      const match = listed?._meta?.contextWindows?.find(
+        (size) => size === parsedId.contextWindowTokens,
+      );
+      return match ?? parsedId.contextWindowTokens;
+    }
+    const advertised = grokAdvertisedContextWindow(
+      available.find((model) => model.modelId === parsedId.baseModelId)?._meta,
+    );
+    if (advertised !== undefined) {
+      return advertised;
+    }
+  }
+  if (selectedModelId !== undefined) {
+    return undefined;
+  }
+  for (const model of available) {
+    if (model._meta?.totalContextTokens !== undefined) {
       return model._meta.totalContextTokens;
     }
   }
   return undefined;
 }
 
-export function grokContextUsageFromPromptResult(
-  result: unknown,
-): { used: number } | undefined {
+export function grokContextUsageFromPromptResult(result: unknown):
+  | {
+      used: number;
+      size?: number;
+      modelId?: string;
+    }
+  | undefined {
   const parsed = grokPromptResultSchema.safeParse(result);
   if (!parsed.success) {
     return undefined;
   }
   const meta = parsed.data._meta;
-  const used =
-    meta?.usage?.inputTokens ??
-    meta?.inputTokens ??
-    meta?.usage?.totalTokens ??
-    meta?.totalTokens;
-  return used === undefined ? undefined : { used };
+  const used = meta?.totalTokens;
+  if (used === undefined) {
+    return undefined;
+  }
+  const modelId = meta?.modelId;
+  const size =
+    meta?.maxTokens ??
+    (modelId === undefined
+      ? undefined
+      : parseGrokContextModelId(modelId).contextWindowTokens);
+  return {
+    used,
+    ...(size === undefined ? {} : { size }),
+    ...(modelId === undefined ? {} : { modelId }),
+  };
 }
 
 const grokReasoningEffortSchema = z

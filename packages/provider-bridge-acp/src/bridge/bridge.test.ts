@@ -5075,9 +5075,7 @@ describe("acp bridge", () => {
       envVars: { FAKE_ACP_GROK_CONTEXT: "1" },
     });
 
-    expect(contextWindowDeltasFor(bbThreadId)).toEqual([
-      { used: 0, size: 500_000 },
-    ]);
+    expect(contextWindowDeltasFor(bbThreadId)).toEqual([]);
 
     sendTurnRequest("turn/start", providerThreadId, {
       input: [{ type: "text", text: "hello", mentions: [] }],
@@ -5085,9 +5083,116 @@ describe("acp bridge", () => {
     await waitForTurnCompleted();
 
     expect(contextWindowDeltasFor(bbThreadId)).toEqual([
-      { used: 0, size: 500_000 },
-      { used: 17_504, size: 500_000 },
+      { used: 26_291, size: 500_000 },
     ]);
+  });
+
+  it("keeps a Grok [context=] selection when the agent reports the bare model id", async () => {
+    const { bbThreadId, providerThreadId } = await startThread({
+      dialectId: "grok",
+      model: "grok-4.7[context=500k]",
+      envVars: {
+        FAKE_ACP_GROK_CONTEXT: "1",
+        FAKE_ACP_INITIAL_MODEL: "grok-4.7",
+      },
+    });
+
+    expect(contextWindowDeltasFor(bbThreadId)).toEqual([]);
+
+    sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "hello", mentions: [] }],
+    });
+    await waitForTurnCompleted();
+
+    expect(contextWindowDeltasFor(bbThreadId)).toEqual([
+      { used: 26_291, size: 500_000 },
+    ]);
+  });
+
+  it("updates the Grok context window as the selected model changes", async () => {
+    const launch: AgentLaunchArgs = {
+      dialectId: "grok",
+      envVars: {
+        FAKE_ACP_GROK_CONTEXT: "1",
+        FAKE_ACP_INITIAL_MODEL: "grok-4.7",
+      },
+    };
+    const { bbThreadId, providerThreadId } = await startThread({
+      ...launch,
+      model: "grok-4.7",
+    });
+    const turnOptions = (model: string) =>
+      executionOptions({
+        model,
+        providerOptions: launchProviderOptions(launch),
+      });
+
+    await completeTurnWith(providerThreadId, "hello", turnOptions("grok-4.7"));
+    expect(contextWindowDeltasFor(bbThreadId)).toEqual([
+      { used: 26_291, size: 256_000 },
+    ]);
+
+    await completeTurnWith(
+      providerThreadId,
+      "hello",
+      turnOptions("gemini-4-neon"),
+    );
+    expect(contextWindowDeltasFor(bbThreadId)).toEqual([
+      { used: 26_291, size: 256_000 },
+      { used: 26_291, size: 300_000 },
+    ]);
+
+    await completeTurnWith(
+      providerThreadId,
+      "hello",
+      turnOptions("claude-opus-5-5[context=1m]"),
+    );
+    expect(contextWindowDeltasFor(bbThreadId)).toEqual([
+      { used: 26_291, size: 256_000 },
+      { used: 26_291, size: 300_000 },
+      { used: 26_291, size: 1_000_000 },
+    ]);
+  });
+
+  it("does not emit used 0 when a failed Grok resume falls back to session/new", async () => {
+    const launch: AgentLaunchArgs = {
+      dialectId: "grok",
+      envVars: {
+        FAKE_ACP_LOAD_SESSION: "1",
+        FAKE_ACP_GROK_CONTEXT: "1",
+      },
+    };
+    const first = await startThread(launch);
+    await stopThread(first.providerThreadId);
+
+    const resumeId = sendRequest("thread/resume", {
+      threadId: first.bbThreadId,
+      cwd: workspaceDir,
+      instructionMode: "append",
+      options: executionOptions({
+        providerOptions: launchProviderOptions({
+          dialectId: "grok",
+          envVars: {
+            FAKE_ACP_FAIL_LOAD: "1",
+            FAKE_ACP_GROK_CONTEXT: "1",
+          },
+        }),
+      }),
+      providerThreadId: first.providerThreadId,
+    });
+    const response = await waitForResponse(resumeId);
+    const result = response.result;
+    if (
+      typeof result !== "object" ||
+      result === null ||
+      Array.isArray(result) ||
+      typeof result.providerThreadId !== "string"
+    ) {
+      throw new Error("thread/resume did not return a providerThreadId");
+    }
+    expect(result.providerThreadId).not.toBe(first.providerThreadId);
+    expect(threadEventsOfType("provider/warning")).not.toHaveLength(0);
+    expect(contextWindowDeltasFor(first.bbThreadId)).toEqual([]);
   });
 
   it("ignores Grok-shaped session _meta on other ACP dialects", async () => {

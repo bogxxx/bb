@@ -83,6 +83,7 @@ import {
   compactionOutcomeForEndTurn,
   grokContextUsageFromPromptResult,
   grokContextWindowSizeFromSessionModels,
+  parseGrokContextModelId,
   resolveAcpDialect,
   type AcpDialect,
   type AcpModelCatalogSettle,
@@ -404,34 +405,106 @@ function sendThreadDeltas(
 function rememberGrokContextWindow(
   session: AcpThreadSession,
   models: unknown,
+  selectedModelId?: string,
 ): void {
   if (session.dialect.id !== "grok") {
     return;
   }
-  const size = grokContextWindowSizeFromSessionModels(models);
+  const size = grokContextWindowSizeFromSessionModels(models, selectedModelId);
   if (size !== undefined) {
     session.grokContextWindowSize = size;
   }
 }
 
-function emitGrokContextWindow(session: AcpThreadSession, used: number): void {
+function grokSelectionContextWindow(
+  session: AcpThreadSession,
+  reportedModelId: string,
+): number | undefined {
+  const selection = session.construction.modelSelection;
+  if (!selection || !("modelId" in selection)) {
+    return undefined;
+  }
+  const selected = parseGrokContextModelId(selection.modelId);
   if (
-    session.dialect.id !== "grok" ||
-    session.grokContextWindowSize === undefined
+    selected.contextWindowTokens === undefined ||
+    selected.baseModelId !== reportedModelId
   ) {
+    return undefined;
+  }
+  return selected.contextWindowTokens;
+}
+
+function grokSelectionKeepsReportedModel(
+  session: AcpThreadSession,
+  reportedModelId: string,
+): boolean {
+  const selection = session.construction.modelSelection;
+  if (!selection || !("modelId" in selection)) {
+    return false;
+  }
+  const selected = parseGrokContextModelId(selection.modelId);
+  return (
+    selected.contextWindowTokens !== undefined &&
+    selected.baseModelId ===
+      parseGrokContextModelId(reportedModelId).baseModelId
+  );
+}
+
+function resolveGrokContextWindowForTurn(
+  session: AcpThreadSession,
+  grokUsage: { size?: number; modelId?: string },
+): number | undefined {
+  if (grokUsage.size !== undefined) {
+    return grokUsage.size;
+  }
+  if (grokUsage.modelId !== undefined) {
+    const selectedWindow = grokSelectionContextWindow(
+      session,
+      grokUsage.modelId,
+    );
+    if (selectedWindow !== undefined) {
+      return selectedWindow;
+    }
+  }
+  return (
+    grokContextWindowSizeFromSessionModels(
+      session.nativeConfig.models,
+      grokUsage.modelId,
+    ) ?? session.grokContextWindowSize
+  );
+}
+
+function emitGrokContextWindow(
+  session: AcpThreadSession,
+  used: number,
+  size: number,
+): void {
+  if (session.dialect.id !== "grok") {
     return;
   }
+  session.grokContextWindowSize = size;
   const cost = session.model.snapshot().usage?.cost ?? undefined;
   sendThreadDeltas(session.bbThreadId, [
     {
       kind: "contextWindow",
       used,
-      size: session.grokContextWindowSize,
+      size,
       estimated: false,
       attach: "open",
       ...(cost === undefined ? {} : { cost }),
     },
   ]);
+}
+
+function emitGrokPromptContext(
+  session: AcpThreadSession,
+  grokUsage: { used: number; size?: number; modelId?: string },
+): void {
+  const size = resolveGrokContextWindowForTurn(session, grokUsage);
+  if (size === undefined) {
+    return;
+  }
+  emitGrokContextWindow(session, grokUsage.used, size);
 }
 
 function emitForSession(
@@ -1692,14 +1765,18 @@ async function selectAcpNativeModel(args: {
   const { configOptions, models } = session.nativeConfig;
   const modelOption = findAcpModelConfigOption(configOptions);
   const availableSessionModels = models?.availableModels ?? [];
+  const agentModelId = parseGrokContextModelId(selection.modelId).baseModelId;
   const sessionModelsIncludeSelection = availableSessionModels.some(
-    (model) => model.modelId === selection.modelId,
+    (model) => model.modelId === agentModelId,
   );
+  const optionValue = modelOption?.currentValue;
+  const optionAlreadySelected =
+    optionValue === selection.modelId || optionValue === agentModelId;
   const shouldSetModel =
-    (modelOption && modelOption.currentValue !== selection.modelId) ||
-    (!modelOption &&
+    (modelOption !== undefined && !optionAlreadySelected) ||
+    (modelOption === undefined &&
       sessionModelsIncludeSelection &&
-      models?.currentModelId !== selection.modelId);
+      models?.currentModelId !== agentModelId);
   if (shouldSetModel) {
     let configState: AcpConfigStateResult | null = null;
     let setModel = !modelOption;
@@ -1710,7 +1787,7 @@ async function selectAcpNativeModel(args: {
           params: {
             sessionId: args.sessionId,
             configId: modelOption.id,
-            value: selection.modelId,
+            value: agentModelId,
           },
           resultSchema: z.union([acpConfigStateResultSchema, z.null()]),
           timeoutMs: ACP_SESSION_CONFIG_TIMEOUT_MS,
@@ -1725,7 +1802,7 @@ async function selectAcpNativeModel(args: {
     if (setModel) {
       configState = await session.connection.request({
         method: "session/set_model",
-        params: { sessionId: args.sessionId, modelId: selection.modelId },
+        params: { sessionId: args.sessionId, modelId: agentModelId },
         resultSchema: z.union([acpConfigStateResultSchema, z.null()]),
         timeoutMs: ACP_SESSION_CONFIG_TIMEOUT_MS,
       });
@@ -1737,13 +1814,13 @@ async function selectAcpNativeModel(args: {
         withAcpConfigValue(
           current.configOptions,
           modelOption?.id,
-          selection.modelId,
+          agentModelId,
         ),
       models:
         configState?.models ??
         (current.models && {
           ...current.models,
-          currentModelId: selection.modelId,
+          currentModelId: agentModelId,
         }),
     };
   }
@@ -1758,6 +1835,11 @@ async function selectAcpNativeModel(args: {
     sessionId: args.sessionId,
     modelSelection: selection,
   });
+  rememberGrokContextWindow(
+    session,
+    session.nativeConfig.models,
+    selection.modelId,
+  );
 }
 
 function withAcpConfigValue(
@@ -1794,8 +1876,12 @@ function acpNativeModelDrifted(
   const currentModelId =
     findAcpModelConfigOption(nativeConfig.configOptions)?.currentValue ??
     nativeConfig.models?.currentModelId;
+  if (currentModelId === undefined) {
+    return false;
+  }
   return (
-    currentModelId !== undefined && currentModelId !== modelSelection.modelId
+    parseGrokContextModelId(currentModelId).baseModelId !==
+    parseGrokContextModelId(modelSelection.modelId).baseModelId
   );
 }
 
@@ -2724,7 +2810,6 @@ async function startAgentSession(
     let sessionId: string | undefined;
     let loadedConfigOptions: readonly AcpConfigOption[] | undefined;
     let loadedModels: AcpSessionModels | undefined;
-    let createdFreshSession = false;
     let forkHandoffProviderThreadId: string | undefined;
     if (request.kind === "fork") {
       const source = getSessionByProviderThreadId(
@@ -2845,7 +2930,6 @@ async function startAgentSession(
         session.pendingInstructions = undefined;
       }
       sessionId = newSession.sessionId;
-      createdFreshSession = true;
       rememberGrokContextWindow(session, newSession.models);
       session.nativeConfig = {
         configOptions: newSession.configOptions,
@@ -2921,9 +3005,6 @@ async function startAgentSession(
       sendThreadDeltas(bbThreadId, [{ kind: "session.reset" }]);
     }
     publishSessionSnapshot(session);
-    if (createdFreshSession) {
-      emitGrokContextWindow(session, 0);
-    }
     session.deferStartEmit = undefined;
     for (const deferred of deferredEmits) {
       if (
@@ -3484,7 +3565,7 @@ function runTurn(
             stopReason = result.stopReason;
             const grokUsage = grokContextUsageFromPromptResult(result);
             if (grokUsage !== undefined) {
-              emitGrokContextWindow(session, grokUsage.used);
+              emitGrokPromptContext(session, grokUsage);
             }
             break;
           } catch (error) {
@@ -3796,7 +3877,7 @@ function startCompaction(
     .then((result) => {
       const grokUsage = grokContextUsageFromPromptResult(result);
       if (grokUsage !== undefined) {
-        emitGrokContextWindow(session, grokUsage.used);
+        emitGrokPromptContext(session, grokUsage);
       }
       finish(
         result.stopReason === "end_turn"
@@ -3969,6 +4050,19 @@ function handleSessionUpdateNotification(
         ...session.nativeConfig,
         configOptions: configState.data.configOptions,
       };
+      const reportedModelId = findAcpModelConfigOption(
+        configState.data.configOptions,
+      )?.currentValue;
+      if (
+        reportedModelId !== undefined &&
+        !grokSelectionKeepsReportedModel(session, reportedModelId)
+      ) {
+        rememberGrokContextWindow(
+          session,
+          session.nativeConfig.models,
+          reportedModelId,
+        );
+      }
     }
   }
   const metaCompaction = readAcpMetaCompaction(parsed.data.update);

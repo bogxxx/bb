@@ -7,6 +7,7 @@ import {
   OPENCODE_ACP_DIALECT,
   grokContextUsageFromPromptResult,
   grokContextWindowSizeFromSessionModels,
+  parseGrokContextModelId,
   registerAcpDialect,
   resolveAcpDialect,
 } from "./dialect.js";
@@ -411,25 +412,142 @@ describe("grok session context _meta", () => {
     ).toBeUndefined();
   });
 
-  it("prefers prompt usage inputTokens for the occupied window", () => {
+  it("uses prompt _meta.totalTokens as the occupied count", () => {
     expect(
       grokContextUsageFromPromptResult({
         stopReason: "end_turn",
         _meta: {
-          totalTokens: 17_538,
-          inputTokens: 17_504,
-          usage: { inputTokens: 17_504, totalTokens: 17_531 },
+          totalTokens: 26_291,
+          inputTokens: 129_701,
+          modelId: "grok-4.7",
+          usage: { inputTokens: 129_701, totalTokens: 130_169 },
         },
       }),
-    ).toEqual({ used: 17_504 });
+    ).toEqual({ used: 26_291, modelId: "grok-4.7" });
     expect(
       grokContextUsageFromPromptResult({
         stopReason: "end_turn",
-        _meta: { totalTokens: 12 },
+        _meta: {
+          inputTokens: 129_701,
+          usage: { inputTokens: 129_701, totalTokens: 130_169 },
+        },
       }),
-    ).toEqual({ used: 12 });
+    ).toBeUndefined();
+    expect(
+      grokContextUsageFromPromptResult({
+        stopReason: "end_turn",
+        _meta: {
+          totalTokens: 26_291,
+          modelId: "grok-4.7",
+          maxTokens: 500_000,
+          inputTokens: 129_701,
+          usage: { inputTokens: 129_701, totalTokens: 130_169 },
+        },
+      }),
+    ).toEqual({ used: 26_291, modelId: "grok-4.7", size: 500_000 });
+    expect(
+      grokContextUsageFromPromptResult({
+        stopReason: "end_turn",
+        _meta: {
+          totalTokens: 26_291,
+          modelId: "grok-4.7[context=500k]",
+        },
+      }),
+    ).toEqual({
+      used: 26_291,
+      modelId: "grok-4.7[context=500k]",
+      size: 500_000,
+    });
     expect(
       grokContextUsageFromPromptResult({ stopReason: "end_turn" }),
     ).toBeUndefined();
+  });
+
+  it("resolves a context window from the model id or the catalog and does not invent one", () => {
+    const models = {
+      currentModelId: "grok-4.7",
+      availableModels: [
+        {
+          modelId: "grok-4.7",
+          _meta: {
+            totalContextTokens: 256_000,
+            contextWindows: [256_000, 500_000],
+          },
+        },
+        {
+          modelId: "gemini-4-neon",
+          _meta: {
+            totalContextTokens: 300_000,
+            contextWindows: [300_000, 1_000_000],
+          },
+        },
+        {
+          modelId: "claude-opus-5-5",
+          _meta: {
+            totalContextTokens: 300_000,
+            contextWindows: [300_000, 1_000_000],
+          },
+        },
+        {
+          modelId: "windows-only",
+          _meta: { contextWindows: [111_000, 222_000] },
+        },
+      ],
+    };
+    expect(
+      grokContextWindowSizeFromSessionModels(models, "grok-4.7[context=500k]"),
+    ).toBe(500_000);
+    expect(
+      grokContextWindowSizeFromSessionModels(
+        models,
+        "claude-opus-5-5[context=1m]",
+      ),
+    ).toBe(1_000_000);
+    expect(
+      grokContextWindowSizeFromSessionModels(
+        { availableModels: [] },
+        "grok-4.7[context=500k]",
+      ),
+    ).toBe(500_000);
+    expect(
+      grokContextWindowSizeFromSessionModels(
+        {
+          availableModels: [
+            {
+              modelId: "grok-4.7",
+              _meta: { totalContextTokens: 256_000, contextWindows: [256_000] },
+            },
+          ],
+        },
+        "grok-4.7[context=500k]",
+      ),
+    ).toBe(500_000);
+    expect(grokContextWindowSizeFromSessionModels(models, "grok-4.7")).toBe(
+      256_000,
+    );
+    expect(
+      grokContextWindowSizeFromSessionModels(models, "gemini-4-neon"),
+    ).toBe(300_000);
+    expect(
+      grokContextWindowSizeFromSessionModels(models, "windows-only"),
+    ).toBe(111_000);
+    expect(
+      grokContextWindowSizeFromSessionModels(models, "missing-model"),
+    ).toBeUndefined();
+    expect(
+      grokContextWindowSizeFromSessionModels(models, "grok-4.6"),
+    ).toBeUndefined();
+    expect(parseGrokContextModelId("grok-4.7").contextWindowTokens).toBe(
+      undefined,
+    );
+    expect(
+      parseGrokContextModelId("grok-4.7[context=0k]").contextWindowTokens,
+    ).toBeUndefined();
+    expect(
+      parseGrokContextModelId("grok-4.7[context=500]").contextWindowTokens,
+    ).toBeUndefined();
+    expect(
+      parseGrokContextModelId("claude-opus-5-5[context=1M]").contextWindowTokens,
+    ).toBe(1_000_000);
   });
 });

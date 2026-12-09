@@ -90,8 +90,9 @@
  * - FAKE_ACP_LOST_SESSION_FILE
  *                            → marker that limits the lost session to the
  *                              first launch
- * - FAKE_ACP_GROK_CONTEXT=1  → advertise Grok model _meta.totalContextTokens
- *                              and prompt-result _meta.usage
+ * - FAKE_ACP_GROK_CONTEXT=1  → advertise distinct model context windows
+ *                              and a prompt-result _meta.totalTokens occupied
+ *                              count (not usage.inputTokens)
  * - FAKE_ACP_COMPACT_STOP_REASON
  *                            → stop reason returned for /compact
  * - FAKE_ACP_COMPACT_UPDATE_STATUS
@@ -544,6 +545,53 @@ function configOptions() {
   ].filter(Boolean);
 }
 
+function grokContextCatalog() {
+  return [
+    {
+      value: "fake/default",
+      name: "Fake Default",
+      totalContextTokens: 500_000,
+      contextWindows: [256_000, 500_000],
+    },
+    {
+      value: "fake/strong",
+      name: "Fake Strong",
+      totalContextTokens: 256_000,
+      contextWindows: [256_000],
+    },
+    {
+      value: "grok-4.7",
+      name: "Grok 4.7",
+      totalContextTokens: 256_000,
+      contextWindows: [256_000, 500_000],
+    },
+    {
+      value: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      totalContextTokens: 300_000,
+      contextWindows: [300_000, 1_000_000],
+    },
+    {
+      value: "claude-opus-5-5",
+      name: "Claude Opus 5.5",
+      totalContextTokens: 300_000,
+      contextWindows: [300_000, 1_000_000],
+    },
+  ];
+}
+
+function grokContextBaseModelId(modelId) {
+  const match = /\[context=(\d+)([km])\]$/iu.exec(modelId);
+  if (match === null) {
+    return modelId;
+  }
+  const digits = Number(match[1]);
+  if (!Number.isSafeInteger(digits) || digits <= 0) {
+    return modelId;
+  }
+  return modelId.slice(0, match.index);
+}
+
 function configState() {
   const state = {};
   const options = configOptions();
@@ -559,13 +607,24 @@ function configState() {
         _meta: grokModelMeta(model.value),
       })),
     };
-  } else if (modelsField || grokContext) {
+  } else if (grokContext) {
+    state.models = {
+      currentModelId: selectedModel,
+      availableModels: grokContextCatalog().map((model) => ({
+        modelId: model.value,
+        name: model.name,
+        _meta: {
+          totalContextTokens: model.totalContextTokens,
+          contextWindows: model.contextWindows,
+        },
+      })),
+    };
+  } else if (modelsField) {
     state.models = {
       currentModelId: selectedModel,
       availableModels: fakeModels.map((model) => ({
         modelId: model.value,
         name: model.name,
-        ...(grokContext ? { _meta: { totalContextTokens: 500_000 } } : {}),
       })),
     };
   }
@@ -1169,7 +1228,14 @@ async function handlePrompt(message) {
       result: {
         stopReason,
         ...(grokContext
-          ? { _meta: { usage: { inputTokens: 17_504, totalTokens: 17_531 } } }
+          ? {
+              _meta: {
+                totalTokens: 26_291,
+                modelId: selectedModel,
+                inputTokens: 129_701,
+                usage: { inputTokens: 129_701, totalTokens: 130_169 },
+              },
+            }
           : {}),
       },
     });
@@ -1423,10 +1489,18 @@ async function handleMessage(message) {
       });
       return;
     case "session/set_model": {
-      const modelId = message.params?.modelId;
-      const availableModels = grokModels ? grokModelOptions() : fakeModels;
+      const requestedModelId = message.params?.modelId;
+      const modelId =
+        grokContext && typeof requestedModelId === "string"
+          ? grokContextBaseModelId(requestedModelId)
+          : requestedModelId;
+      const availableModels = grokModels
+        ? grokModelOptions()
+        : grokContext
+          ? grokContextCatalog()
+          : fakeModels;
       if (
-        (!grokModels && !modelConfig && !modelsField) ||
+        (!grokModels && !modelConfig && !modelsField && !grokContext) ||
         typeof modelId !== "string" ||
         !availableModels.some((model) => model.value === modelId)
       ) {
