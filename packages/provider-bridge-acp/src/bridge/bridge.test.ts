@@ -5109,6 +5109,93 @@ describe("acp bridge", () => {
     ]);
   });
 
+  it("sends the full Grok [context=] model id and the bare id when that suffix is cleared", async () => {
+    const requestLog = join(workspaceDir, "grok-context-set-model.jsonl");
+    const launch: AgentLaunchArgs = {
+      dialectId: "grok",
+      envVars: {
+        FAKE_ACP_GROK_CONTEXT: "1",
+        FAKE_ACP_INITIAL_MODEL: "grok-4.7",
+        FAKE_ACP_REQUEST_LOG: requestLog,
+      },
+    };
+    const { providerThreadId } = await startThread({
+      ...launch,
+      model: "grok-4.7[context=500k]",
+    });
+    const turnOptions = (model: string) =>
+      executionOptions({
+        model,
+        providerOptions: launchProviderOptions(launch),
+      });
+    const modelIds = () =>
+      loggedAcpRequests(requestLog)
+        .filter((request) => request.method === "session/set_model")
+        .map((request) => request.params?.modelId);
+
+    expect(modelIds()).toEqual(["grok-4.7[context=500k]"]);
+
+    await completeTurnWith(
+      providerThreadId,
+      "hello",
+      turnOptions("grok-4.7[context=500k]"),
+    );
+    expect(modelIds()).toEqual(["grok-4.7[context=500k]"]);
+
+    await completeTurnWith(providerThreadId, "hello", turnOptions("grok-4.7"));
+    expect(modelIds()).toEqual(["grok-4.7[context=500k]", "grok-4.7"]);
+  });
+
+  it("sends the full Grok [context=] model id through session/set_config_option", async () => {
+    const requestLog = join(workspaceDir, "grok-context-set-config.jsonl");
+    await startThread({
+      dialectId: "grok",
+      model: "claude-opus-5-5[context=1m]",
+      envVars: {
+        FAKE_ACP_GROK_CONTEXT: "1",
+        FAKE_ACP_MODEL_CONFIG: "1",
+        FAKE_ACP_INITIAL_MODEL: "grok-4.7",
+        FAKE_ACP_REQUEST_LOG: requestLog,
+      },
+    });
+
+    expect(
+      loggedAcpRequests(requestLog).flatMap((request) =>
+        request.method === "session/set_config_option" ? [request.params] : [],
+      ),
+    ).toContainEqual({
+      sessionId: expect.any(String),
+      configId: "model",
+      value: "claude-opus-5-5[context=1m]",
+    });
+    expect(
+      loggedAcpRequests(requestLog).some(
+        (request) => request.method === "session/set_model",
+      ),
+    ).toBe(false);
+  });
+
+  it("keeps the selected Grok [context=] window when the prompt result omits modelId", async () => {
+    const { bbThreadId, providerThreadId } = await startThread({
+      dialectId: "grok",
+      model: "grok-4.7[context=500k]",
+      envVars: {
+        FAKE_ACP_GROK_CONTEXT: "1",
+        FAKE_ACP_GROK_CONTEXT_OMIT_MODEL_ID: "1",
+        FAKE_ACP_INITIAL_MODEL: "grok-4.7",
+      },
+    });
+
+    sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "hello", mentions: [] }],
+    });
+    await waitForTurnCompleted();
+
+    expect(contextWindowDeltasFor(bbThreadId)).toEqual([
+      { used: 26_291, size: 500_000 },
+    ]);
+  });
+
   it("updates the Grok context window as the selected model changes", async () => {
     const launch: AgentLaunchArgs = {
       dialectId: "grok",

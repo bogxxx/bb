@@ -450,6 +450,16 @@ function grokSelectionKeepsReportedModel(
   );
 }
 
+function selectedGrokContextWindow(
+  session: AcpThreadSession,
+): number | undefined {
+  const selection = session.construction.modelSelection;
+  if (!selection || !("modelId" in selection)) {
+    return undefined;
+  }
+  return parseGrokContextModelId(selection.modelId).contextWindowTokens;
+}
+
 function resolveGrokContextWindowForTurn(
   session: AcpThreadSession,
   grokUsage: { size?: number; modelId?: string },
@@ -465,12 +475,17 @@ function resolveGrokContextWindowForTurn(
     if (selectedWindow !== undefined) {
       return selectedWindow;
     }
+    return (
+      grokContextWindowSizeFromSessionModels(
+        session.nativeConfig.models,
+        grokUsage.modelId,
+      ) ?? session.grokContextWindowSize
+    );
   }
   return (
-    grokContextWindowSizeFromSessionModels(
-      session.nativeConfig.models,
-      grokUsage.modelId,
-    ) ?? session.grokContextWindowSize
+    selectedGrokContextWindow(session) ??
+    session.grokContextWindowSize ??
+    grokContextWindowSizeFromSessionModels(session.nativeConfig.models)
   );
 }
 
@@ -1765,18 +1780,31 @@ async function selectAcpNativeModel(args: {
   const { configOptions, models } = session.nativeConfig;
   const modelOption = findAcpModelConfigOption(configOptions);
   const availableSessionModels = models?.availableModels ?? [];
-  const agentModelId = parseGrokContextModelId(selection.modelId).baseModelId;
+  const requestedModelId = selection.modelId;
+  const agentModelId = parseGrokContextModelId(requestedModelId).baseModelId;
   const sessionModelsIncludeSelection = availableSessionModels.some(
     (model) => model.modelId === agentModelId,
   );
   const optionValue = modelOption?.currentValue;
-  const optionAlreadySelected =
-    optionValue === selection.modelId || optionValue === agentModelId;
+  const previous = session.construction.modelSelection;
+  const previousContext =
+    previous && "modelId" in previous
+      ? parseGrokContextModelId(previous.modelId)
+      : undefined;
+  const requestedContext = parseGrokContextModelId(requestedModelId);
+  const dropsContextSuffix =
+    previousContext?.contextWindowTokens !== undefined &&
+    requestedContext.contextWindowTokens === undefined &&
+    previousContext.baseModelId === requestedContext.baseModelId &&
+    previous !== undefined &&
+    "modelId" in previous &&
+    previous.modelId !== requestedModelId;
   const shouldSetModel =
-    (modelOption !== undefined && !optionAlreadySelected) ||
+    dropsContextSuffix ||
+    (modelOption !== undefined && optionValue !== requestedModelId) ||
     (modelOption === undefined &&
       sessionModelsIncludeSelection &&
-      models?.currentModelId !== agentModelId);
+      models?.currentModelId !== requestedModelId);
   if (shouldSetModel) {
     let configState: AcpConfigStateResult | null = null;
     let setModel = !modelOption;
@@ -1787,7 +1815,7 @@ async function selectAcpNativeModel(args: {
           params: {
             sessionId: args.sessionId,
             configId: modelOption.id,
-            value: agentModelId,
+            value: requestedModelId,
           },
           resultSchema: z.union([acpConfigStateResultSchema, z.null()]),
           timeoutMs: ACP_SESSION_CONFIG_TIMEOUT_MS,
@@ -1802,7 +1830,7 @@ async function selectAcpNativeModel(args: {
     if (setModel) {
       configState = await session.connection.request({
         method: "session/set_model",
-        params: { sessionId: args.sessionId, modelId: agentModelId },
+        params: { sessionId: args.sessionId, modelId: requestedModelId },
         resultSchema: z.union([acpConfigStateResultSchema, z.null()]),
         timeoutMs: ACP_SESSION_CONFIG_TIMEOUT_MS,
       });
@@ -1814,13 +1842,13 @@ async function selectAcpNativeModel(args: {
         withAcpConfigValue(
           current.configOptions,
           modelOption?.id,
-          agentModelId,
+          requestedModelId,
         ),
       models:
         configState?.models ??
         (current.models && {
           ...current.models,
-          currentModelId: agentModelId,
+          currentModelId: requestedModelId,
         }),
     };
   }

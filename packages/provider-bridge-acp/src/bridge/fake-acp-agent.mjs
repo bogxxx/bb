@@ -92,7 +92,12 @@
  *                              first launch
  * - FAKE_ACP_GROK_CONTEXT=1  → advertise distinct model context windows
  *                              and a prompt-result _meta.totalTokens occupied
- *                              count (not usage.inputTokens)
+ *                              count (not usage.inputTokens). A [context=]
+ *                              model id is accepted on session/set_model and
+ *                              session/set_config_option; the prompt echoes
+ *                              the base id.
+ * - FAKE_ACP_GROK_CONTEXT_OMIT_MODEL_ID=1
+ *                              → that prompt _meta has no modelId
  * - FAKE_ACP_COMPACT_STOP_REASON
  *                            → stop reason returned for /compact
  * - FAKE_ACP_COMPACT_UPDATE_STATUS
@@ -1231,7 +1236,9 @@ async function handlePrompt(message) {
           ? {
               _meta: {
                 totalTokens: 26_291,
-                modelId: selectedModel,
+                ...(process.env.FAKE_ACP_GROK_CONTEXT_OMIT_MODEL_ID === "1"
+                  ? {}
+                  : { modelId: selectedModel }),
                 inputTokens: 129_701,
                 usage: { inputTokens: 129_701, totalTokens: 130_169 },
               },
@@ -1531,11 +1538,19 @@ async function handleMessage(message) {
           });
           return;
         }
-        const availableModels = grokModels ? grokModelOptions() : fakeModels;
+        const acceptedModelId =
+          grokContext && typeof value === "string"
+            ? grokContextBaseModelId(value)
+            : value;
+        const availableModels = grokModels
+          ? grokModelOptions()
+          : grokContext
+            ? grokContextCatalog()
+            : fakeModels;
         if (
-          (!grokModels && !modelConfig) ||
-          typeof value !== "string" ||
-          !availableModels.some((model) => model.value === value)
+          (!grokModels && !modelConfig && !grokContext) ||
+          typeof acceptedModelId !== "string" ||
+          !availableModels.some((model) => model.value === acceptedModelId)
         ) {
           send({
             jsonrpc: "2.0",
@@ -1553,7 +1568,7 @@ async function handleMessage(message) {
         const previousConfig = configState();
         const previousModel = selectedModel;
         if (value !== "fake/strong" || modelConfigReply !== "stale") {
-          selectedModel = value;
+          selectedModel = acceptedModelId;
         }
         const result = emptyModelResult ? {} : configState();
         if (value === "fake/strong") {
