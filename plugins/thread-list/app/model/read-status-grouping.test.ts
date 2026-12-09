@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { makeSidebarThread, type SidebarThreadOverrides } from "./fixtures.js";
 import {
+  buildProjectThreadGroups,
   buildSectionThreadList,
   compareStandardThreads,
   type ThreadComparator,
@@ -34,6 +35,93 @@ describe("createThreadUnreadPredicate", () => {
     expect(isUnread(thread("read", read))).toBe(false);
     expect(isUnread(thread("child", { parentThreadId: "root" }))).toBe(false);
     expect(isUnread(thread("running", { status: "active" }))).toBe(false);
+  });
+
+  it("never counts an archived thread as unread", () => {
+    const isUnread = createThreadUnreadPredicate(null);
+
+    expect(isUnread(thread("archived", { archivedAt: 50 }))).toBe(false);
+  });
+});
+
+describe("groupComparatorByReadStatus with archived threads", () => {
+  it("keeps archived rows in archive order even when an older one is unread", () => {
+    const threads = [
+      thread("archived-old-unread", { archivedAt: 100 }),
+      thread("archived-new-read", { archivedAt: 300, ...read }),
+      thread("archived-mid-read", { archivedAt: 200, ...read }),
+    ];
+    const compare = groupComparatorByReadStatus(
+      compareStandardThreads,
+      createThreadUnreadPredicate(null),
+    );
+
+    expect(threads.sort(compare).map(({ id }) => id)).toEqual([
+      "archived-new-read",
+      "archived-mid-read",
+      "archived-old-unread",
+    ]);
+  });
+});
+
+describe("groupComparatorByReadStatus with snoozed live siblings", () => {
+  it("keeps archived siblings in archive order when unread live siblings sit between them", () => {
+    const threads = [
+      thread("parent", { isHidden: true, ...read }),
+      thread("archived-new", {
+        parentThreadId: "parent",
+        isHidden: true,
+        archivedAt: 300,
+        ...read,
+      }),
+      thread("live-unread", {
+        parentThreadId: "parent",
+        isHidden: true,
+        latestAttentionAt: 250,
+      }),
+      thread("archived-mid", {
+        parentThreadId: "parent",
+        isHidden: true,
+        archivedAt: 200,
+      }),
+      thread("live-read", {
+        parentThreadId: "parent",
+        isHidden: true,
+        latestAttentionAt: 150,
+        ...read,
+      }),
+      thread("archived-old", {
+        parentThreadId: "parent",
+        isHidden: true,
+        archivedAt: 100,
+        ...read,
+      }),
+    ];
+    const items = buildProjectThreadGroups(
+      threads,
+      groupComparatorByReadStatus(
+        compareStandardThreads,
+        createThreadUnreadPredicate(null),
+      ),
+      false,
+      true,
+      { includeActive: true, includeArchived: true },
+    );
+    const parent = items[0];
+    expect(items).toHaveLength(1);
+    expect(
+      parent?.kind === "thread"
+        ? parent.node.children.map((item) =>
+            item.kind === "thread" ? item.node.thread.id : "",
+          )
+        : [],
+    ).toEqual([
+      "archived-new",
+      "live-unread",
+      "archived-mid",
+      "live-read",
+      "archived-old",
+    ]);
   });
 });
 

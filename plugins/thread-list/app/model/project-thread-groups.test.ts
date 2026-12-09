@@ -5,7 +5,10 @@ import {
   compareByCreatedAtDescending,
   compareStandardThreads,
   createSidebarProjectIdResolver,
+  getProjectThreadItemDescendants,
   resolveSidebarProjectId,
+  selectSidebarVisibleThreads,
+  type SidebarLifecycleSelection,
   type ProjectThreadItem,
   type ProjectThreadNode,
   type ThreadComparator,
@@ -116,6 +119,118 @@ function findNode(
 
   return null;
 }
+
+describe("archived threads under the updated sort", () => {
+  it("orders archived roots by archivedAt descending even when latestAttentionAt points the other way", () => {
+    const threads = [
+      createThread({
+        id: "resolve-429",
+        archivedAt: 100,
+        latestAttentionAt: 300,
+        createdAt: 1,
+      }),
+      createThread({
+        id: "install-cursor",
+        archivedAt: 200,
+        latestAttentionAt: 50,
+        createdAt: 2,
+      }),
+    ];
+
+    expect(
+      summarizeItems(buildProjectThreadGroups(threads, compareStandardThreads)),
+    ).toEqual(["install-cursor", "resolve-429"]);
+  });
+
+  it("orders archived children under an active parent by archivedAt, ignoring a larger statusChangedAt", () => {
+    const threads = [
+      createThread({ id: "parent", createdAt: 1, latestAttentionAt: 10 }),
+      createThread({
+        id: "archived-earlier",
+        parentThreadId: "parent",
+        archivedAt: 100,
+        latestAttentionAt: 5,
+        experimental_statusChangedAt: 900,
+        createdAt: 2,
+      }),
+      createThread({
+        id: "archived-later",
+        parentThreadId: "parent",
+        archivedAt: 200,
+        latestAttentionAt: 5,
+        experimental_statusChangedAt: 10,
+        createdAt: 3,
+      }),
+    ];
+
+    expect(
+      summarizeItems(buildProjectThreadGroups(threads, compareStandardThreads)),
+    ).toEqual([
+      {
+        id: "parent",
+        children: ["archived-later", "archived-earlier"],
+      },
+    ]);
+  });
+
+  it("interleaves archived roots by archive time and keeps live roots in their previous order", () => {
+    const threads = [
+      createThread({ id: "live-old", latestAttentionAt: 10, createdAt: 1 }),
+      createThread({ id: "live-new", latestAttentionAt: 30, createdAt: 2 }),
+      createThread({
+        id: "archived",
+        archivedAt: 20,
+        latestAttentionAt: 500,
+        createdAt: 3,
+      }),
+    ];
+
+    expect(
+      summarizeItems(buildProjectThreadGroups(threads, compareStandardThreads)),
+    ).toEqual(["live-new", "archived", "live-old"]);
+  });
+
+  it("breaks equal archivedAt ties by createdAt descending, then id", () => {
+    const threads = [
+      createThread({ id: "arch-a", archivedAt: 50, createdAt: 1 }),
+      createThread({ id: "arch-c", archivedAt: 50, createdAt: 3 }),
+      createThread({ id: "arch-b", archivedAt: 50, createdAt: 3 }),
+    ];
+
+    expect(
+      summarizeItems(buildProjectThreadGroups(threads, compareStandardThreads)),
+    ).toEqual(["arch-b", "arch-c", "arch-a"]);
+  });
+
+  it("keeps the created sort on createdAt for archived rows", () => {
+    const threads = [
+      createThread({ id: "older-created", archivedAt: 900, createdAt: 1 }),
+      createThread({ id: "newer-created", archivedAt: 100, createdAt: 2 }),
+    ];
+
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups(threads, compareByCreatedAtDescending),
+      ),
+    ).toEqual(["newer-created", "older-created"]);
+  });
+
+  it("nests a fork under its source when the source is the mapped display parent", () => {
+    const threads = [
+      createThread({ id: "source", archivedAt: 10, createdAt: 1 }),
+      createThread({
+        id: "fork",
+        parentThreadId: "source",
+        archivedAt: 20,
+        createdAt: 2,
+      }),
+    ];
+
+    expect(
+      summarizeItems(buildProjectThreadGroups(threads, compareStandardThreads)),
+    ).toEqual([{ id: "source", children: ["fork"] }]);
+  });
+});
 
 describe("buildProjectThreadGroups", () => {
   it("orders completed children and grandchildren by status activity without moving roots", () => {
@@ -334,6 +449,41 @@ describe("buildProjectThreadGroups", () => {
     expect(findNode(rootItems, "thr_parent")?.children).toEqual([]);
     expect(findNode(rootItems, "thr_fork")?.depth).toBe(0);
     expect(findNode(rootItems, "thr_sidechat")).toBeNull();
+  });
+
+  it("nests hidden archived threads only when includeHidden is set", () => {
+    const threads = [
+      createThread({
+        id: "hidden-active",
+        isHidden: true,
+        createdAt: 5,
+      }),
+      createThread({
+        id: "hidden-root",
+        isHidden: true,
+        archivedAt: 1,
+        createdAt: 10,
+      }),
+      createThread({
+        id: "hidden-child",
+        parentThreadId: "hidden-root",
+        isHidden: true,
+        archivedAt: 2,
+        createdAt: 20,
+      }),
+    ];
+
+    expect(summarizeItems(buildProjectThreadGroups(threads))).toEqual([]);
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups(threads, compareStandardThreads, true, true),
+      ),
+    ).toEqual([
+      {
+        id: "hidden-root",
+        children: ["hidden-child"],
+      },
+    ]);
   });
 
   it("orders orphaned children as project roots by attention", () => {
@@ -790,6 +940,115 @@ describe("worktree grouping preference", () => {
 });
 
 describe("section bucketing", () => {
+  it("drops hidden active threads and shows hidden archived threads only when includeHidden is set", () => {
+    const threads = [
+      createThread({
+        id: "visible-section",
+        sectionId: "sec_work",
+        createdAt: 10,
+        latestAttentionAt: 10,
+      }),
+      createThread({
+        id: "hidden-active",
+        sectionId: "sec_work",
+        isHidden: true,
+        createdAt: 15,
+        latestAttentionAt: 15,
+      }),
+      createThread({
+        id: "hidden-section",
+        sectionId: "sec_work",
+        isHidden: true,
+        archivedAt: 1,
+        createdAt: 20,
+        latestAttentionAt: 20,
+      }),
+      createThread({
+        id: "hidden-section-child",
+        parentThreadId: "hidden-section",
+        sectionId: "sec_work",
+        isHidden: true,
+        archivedAt: 2,
+        createdAt: 30,
+        latestAttentionAt: 30,
+      }),
+      createThread({
+        id: "visible-loose",
+        createdAt: 40,
+        latestAttentionAt: 40,
+      }),
+      createThread({
+        id: "hidden-loose-child",
+        parentThreadId: "visible-loose",
+        isHidden: true,
+        archivedAt: 3,
+        createdAt: 50,
+        latestAttentionAt: 50,
+      }),
+      createThread({
+        id: "hidden-loose",
+        isHidden: true,
+        archivedAt: 4,
+        createdAt: 60,
+        latestAttentionAt: 60,
+      }),
+    ];
+    const sections = [{ id: "sec_work", name: "Work" }];
+    const dropped = [
+      {
+        section: "chronological::sec_work",
+        name: "Work",
+        items: ["visible-section"],
+      },
+      "visible-loose",
+    ];
+
+    expect(
+      summarizeItems(
+        buildSectionThreadList(threads, compareStandardThreads, sections),
+      ),
+    ).toEqual(dropped);
+    expect(
+      summarizeItems(
+        buildSectionThreadList(
+          threads,
+          compareStandardThreads,
+          sections,
+          false,
+          false,
+        ),
+      ),
+    ).toEqual(dropped);
+    expect(
+      summarizeItems(
+        buildSectionThreadList(
+          threads,
+          compareStandardThreads,
+          sections,
+          false,
+          true,
+        ),
+      ),
+    ).toEqual([
+      {
+        section: "chronological::sec_work",
+        name: "Work",
+        items: [
+          "visible-section",
+          {
+            id: "hidden-section",
+            children: ["hidden-section-child"],
+          },
+        ],
+      },
+      {
+        id: "visible-loose",
+        children: ["hidden-loose-child"],
+      },
+      "hidden-loose",
+    ]);
+  });
+
   it("buckets threads into flat sections by section id, sections above loose threads", () => {
     const items = buildSectionThreadList(
       [
@@ -1079,6 +1338,701 @@ describe("resolveSidebarProjectId", () => {
       "thr_child",
       "thr_child",
       "thr_child",
+    ]);
+  });
+});
+
+describe("sidebar anchor parents", () => {
+  function anchorThreads() {
+    return [
+      createThread({
+        id: "hidden-parent",
+        isHidden: true,
+        createdAt: 10,
+        latestAttentionAt: 10,
+      }),
+      createThread({
+        id: "archived-child",
+        parentThreadId: "hidden-parent",
+        isHidden: true,
+        archivedAt: 2,
+        createdAt: 20,
+        latestAttentionAt: 20,
+      }),
+      createThread({
+        id: "unrelated-hidden",
+        isHidden: true,
+        createdAt: 30,
+        latestAttentionAt: 30,
+      }),
+    ];
+  }
+
+  it("nests an archived hidden child under its hidden unarchived parent", () => {
+    const threads = anchorThreads();
+    const nested = [
+      {
+        id: "hidden-parent",
+        children: ["archived-child"],
+      },
+    ];
+    expect(
+      selectSidebarVisibleThreads(threads, true).map((thread) => thread.id),
+    ).toEqual(["hidden-parent", "archived-child"]);
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups(threads, compareStandardThreads, true, true),
+      ),
+    ).toEqual(nested);
+    expect(
+      summarizeItems(
+        buildSectionThreadList(
+          threads,
+          compareStandardThreads,
+          [],
+          false,
+          true,
+        ),
+      ),
+    ).toEqual(nested);
+  });
+
+  it("drops a hidden unarchived parent that has no visible children", () => {
+    const threads = [
+      createThread({
+        id: "hidden-parent",
+        isHidden: true,
+        createdAt: 10,
+      }),
+    ];
+    expect(selectSidebarVisibleThreads(threads, true)).toEqual([]);
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups(threads, compareStandardThreads, true, true),
+      ),
+    ).toEqual([]);
+    expect(
+      summarizeItems(
+        buildSectionThreadList(
+          threads,
+          compareStandardThreads,
+          [],
+          false,
+          true,
+        ),
+      ),
+    ).toEqual([]);
+  });
+
+  it("nests a hidden grandparent, hidden parent, and archived child", () => {
+    const threads = [
+      createThread({
+        id: "hidden-grand",
+        isHidden: true,
+        createdAt: 10,
+        latestAttentionAt: 10,
+      }),
+      createThread({
+        id: "hidden-parent",
+        parentThreadId: "hidden-grand",
+        isHidden: true,
+        createdAt: 20,
+        latestAttentionAt: 20,
+      }),
+      createThread({
+        id: "archived-child",
+        parentThreadId: "hidden-parent",
+        isHidden: true,
+        archivedAt: 3,
+        createdAt: 30,
+        latestAttentionAt: 30,
+      }),
+    ];
+    const nested = [
+      {
+        id: "hidden-grand",
+        children: [
+          {
+            id: "hidden-parent",
+            children: ["archived-child"],
+          },
+        ],
+      },
+    ];
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups(threads, compareStandardThreads, true, true),
+      ),
+    ).toEqual(nested);
+    expect(
+      summarizeItems(
+        buildSectionThreadList(
+          threads,
+          compareStandardThreads,
+          [],
+          false,
+          true,
+        ),
+      ),
+    ).toEqual(nested);
+  });
+
+  it("keeps a hidden archived parent as an anchor for a visible active child", () => {
+    const threads = [
+      createThread({
+        id: "hidden-parent",
+        isHidden: true,
+        archivedAt: 4,
+        createdAt: 10,
+        latestAttentionAt: 10,
+      }),
+      createThread({
+        id: "active-child",
+        parentThreadId: "hidden-parent",
+        createdAt: 20,
+        latestAttentionAt: 20,
+      }),
+    ];
+    expect(summarizeItems(buildProjectThreadGroups(threads))).toEqual([
+      {
+        id: "hidden-parent",
+        children: ["active-child"],
+      },
+    ]);
+    expect(summarizeItems(buildSectionThreadList(threads))).toEqual([
+      {
+        id: "hidden-parent",
+        children: ["active-child"],
+      },
+    ]);
+  });
+
+  it("drops an out-of-lifecycle parent whose only in-filter child is absent", () => {
+    const activeOnly: SidebarLifecycleSelection = {
+      includeActive: true,
+      includeArchived: false,
+    };
+    const archivedOnly: SidebarLifecycleSelection = {
+      includeActive: false,
+      includeArchived: true,
+    };
+    const archivedParent = [
+      createThread({
+        id: "archived-parent",
+        archivedAt: 4,
+        createdAt: 10,
+        latestAttentionAt: 10,
+      }),
+    ];
+    const activeParent = [
+      createThread({
+        id: "active-parent",
+        createdAt: 10,
+        latestAttentionAt: 10,
+      }),
+    ];
+    expect(
+      selectSidebarVisibleThreads(archivedParent, false, activeOnly),
+    ).toEqual([]);
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups(
+          archivedParent,
+          compareStandardThreads,
+          false,
+          false,
+          activeOnly,
+        ),
+      ),
+    ).toEqual([]);
+    expect(
+      summarizeItems(
+        buildSectionThreadList(
+          archivedParent,
+          compareStandardThreads,
+          [],
+          false,
+          false,
+          activeOnly,
+        ),
+      ),
+    ).toEqual([]);
+    expect(
+      selectSidebarVisibleThreads(activeParent, true, archivedOnly),
+    ).toEqual([]);
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups(
+          activeParent,
+          compareStandardThreads,
+          false,
+          true,
+          archivedOnly,
+        ),
+      ),
+    ).toEqual([]);
+    expect(
+      summarizeItems(
+        buildSectionThreadList(
+          activeParent,
+          compareStandardThreads,
+          [],
+          false,
+          true,
+          archivedOnly,
+        ),
+      ),
+    ).toEqual([]);
+  });
+
+  it("keeps an out-of-lifecycle parent when its in-filter child is in the list", () => {
+    const activeOnly: SidebarLifecycleSelection = {
+      includeActive: true,
+      includeArchived: false,
+    };
+    const archivedOnly: SidebarLifecycleSelection = {
+      includeActive: false,
+      includeArchived: true,
+    };
+    const archivedParent = createThread({
+      id: "archived-parent",
+      archivedAt: 4,
+      createdAt: 10,
+      latestAttentionAt: 10,
+    });
+    const activeChild = createThread({
+      id: "active-child",
+      parentThreadId: "archived-parent",
+      createdAt: 20,
+      latestAttentionAt: 20,
+    });
+    const activeParent = createThread({
+      id: "active-parent",
+      createdAt: 10,
+      latestAttentionAt: 10,
+    });
+    const archivedChild = createThread({
+      id: "archived-child",
+      parentThreadId: "active-parent",
+      isHidden: true,
+      archivedAt: 2,
+      createdAt: 20,
+      latestAttentionAt: 20,
+    });
+    const activeNested = [
+      { id: "archived-parent", children: ["active-child"] },
+    ];
+    const archivedNested = [
+      { id: "active-parent", children: ["archived-child"] },
+    ];
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups(
+          [archivedParent, activeChild],
+          compareStandardThreads,
+          false,
+          false,
+          activeOnly,
+        ),
+      ),
+    ).toEqual(activeNested);
+    expect(
+      summarizeItems(
+        buildSectionThreadList(
+          [archivedParent, activeChild],
+          compareStandardThreads,
+          [],
+          false,
+          false,
+          activeOnly,
+        ),
+      ),
+    ).toEqual(activeNested);
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups(
+          [activeParent, archivedChild],
+          compareStandardThreads,
+          false,
+          true,
+          archivedOnly,
+        ),
+      ),
+    ).toEqual(archivedNested);
+    expect(
+      summarizeItems(
+        buildSectionThreadList(
+          [activeParent, archivedChild],
+          compareStandardThreads,
+          [],
+          false,
+          true,
+          archivedOnly,
+        ),
+      ),
+    ).toEqual(archivedNested);
+  });
+
+  it("keeps a visible archived parent and child nested", () => {
+    const threads = [
+      createThread({
+        id: "archived-parent",
+        archivedAt: 1,
+        createdAt: 10,
+        latestAttentionAt: 10,
+      }),
+      createThread({
+        id: "archived-child",
+        parentThreadId: "archived-parent",
+        archivedAt: 2,
+        createdAt: 20,
+        latestAttentionAt: 20,
+      }),
+    ];
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups(threads, compareStandardThreads, true, true),
+      ),
+    ).toEqual([
+      {
+        id: "archived-parent",
+        children: ["archived-child"],
+      },
+    ]);
+  });
+});
+
+describe("snoozed subtrees in the archived view", () => {
+  const bothLifecycles: SidebarLifecycleSelection = {
+    includeActive: true,
+    includeArchived: true,
+  };
+  const archivedOnly: SidebarLifecycleSelection = {
+    includeActive: false,
+    includeArchived: true,
+  };
+
+  function snoozedTree(): SidebarThread[] {
+    return [
+      createThread({
+        id: "snoozed-parent",
+        isHidden: true,
+        createdAt: 1,
+        latestAttentionAt: 1,
+      }),
+      createThread({
+        id: "archived-review",
+        parentThreadId: "snoozed-parent",
+        isHidden: true,
+        archivedAt: 40,
+        createdAt: 2,
+        latestAttentionAt: 2,
+      }),
+      createThread({
+        id: "plan",
+        parentThreadId: "snoozed-parent",
+        isHidden: true,
+        createdAt: 3,
+        latestAttentionAt: 50,
+      }),
+      createThread({
+        id: "explore",
+        parentThreadId: "snoozed-parent",
+        isHidden: true,
+        createdAt: 4,
+        latestAttentionAt: 30,
+      }),
+      createThread({
+        id: "contribute",
+        parentThreadId: "snoozed-parent",
+        isHidden: true,
+        createdAt: 5,
+        latestAttentionAt: 20,
+      }),
+      createThread({
+        id: "grandchild",
+        parentThreadId: "contribute",
+        isHidden: true,
+        createdAt: 6,
+        latestAttentionAt: 10,
+      }),
+    ];
+  }
+
+  const wholeTree = [
+    {
+      id: "snoozed-parent",
+      children: [
+        "plan",
+        "archived-review",
+        "explore",
+        { id: "contribute", children: ["grandchild"] },
+      ],
+    },
+  ];
+
+  it("nests every live snoozed descendant under a shown snoozed parent in each builder", () => {
+    for (const lifecycles of [undefined, bothLifecycles]) {
+      const threads = snoozedTree();
+      expect(
+        selectSidebarVisibleThreads(threads, true, lifecycles)
+          .map((thread) => thread.id)
+          .sort(),
+      ).toEqual(threads.map((thread) => thread.id).sort());
+      expect(
+        summarizeItems(
+          buildProjectThreadGroups(
+            threads,
+            compareStandardThreads,
+            true,
+            true,
+            lifecycles,
+          ),
+        ),
+      ).toEqual(wholeTree);
+      expect(
+        summarizeItems(
+          buildSectionThreadList(
+            threads,
+            compareStandardThreads,
+            [],
+            false,
+            true,
+            lifecycles,
+          ),
+        ),
+      ).toEqual(wholeTree);
+    }
+  });
+
+  it("does not depend on the order rows arrive in", () => {
+    const threads = snoozedTree().reverse();
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups(
+          threads,
+          compareStandardThreads,
+          true,
+          true,
+          bothLifecycles,
+        ),
+      ),
+    ).toEqual(wholeTree);
+  });
+
+  it("keeps a snoozed tree with no shown member out of the view", () => {
+    const threads = snoozedTree().filter(
+      (thread) => thread.id !== "archived-review",
+    );
+    expect(selectSidebarVisibleThreads(threads, true, bothLifecycles)).toEqual(
+      [],
+    );
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups(
+          threads,
+          compareStandardThreads,
+          true,
+          true,
+          bothLifecycles,
+        ),
+      ),
+    ).toEqual([]);
+  });
+
+  it("drops live snoozed rows with Archived off and keeps only the anchored visible child", () => {
+    const threads = [
+      ...snoozedTree(),
+      createThread({
+        id: "visible-child",
+        parentThreadId: "snoozed-parent",
+        createdAt: 7,
+        latestAttentionAt: 60,
+      }),
+    ];
+    const activeOnly: SidebarLifecycleSelection = {
+      includeActive: true,
+      includeArchived: false,
+    };
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups(
+          threads,
+          compareStandardThreads,
+          true,
+          false,
+          activeOnly,
+        ),
+      ),
+    ).toEqual([{ id: "snoozed-parent", children: ["visible-child"] }]);
+    expect(
+      selectSidebarVisibleThreads(threads, false).map((thread) => thread.id),
+    ).toEqual(["snoozed-parent", "visible-child"]);
+  });
+
+  it("keeps live snoozed rows out of archived-only mode", () => {
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups(
+          snoozedTree(),
+          compareStandardThreads,
+          true,
+          true,
+          archivedOnly,
+        ),
+      ),
+    ).toEqual([{ id: "snoozed-parent", children: ["archived-review"] }]);
+  });
+
+  it("admits a hidden fork whose display parent is a shown snoozed source", () => {
+    const threads = [
+      ...snoozedTree(),
+      createThread({
+        id: "hidden-fork",
+        parentThreadId: "snoozed-parent",
+        originKind: "fork",
+        sourceThreadId: "snoozed-parent",
+        isHidden: true,
+        createdAt: 8,
+        latestAttentionAt: 5,
+      }),
+      createThread({
+        id: "fork-child",
+        parentThreadId: "hidden-fork",
+        isHidden: true,
+        createdAt: 9,
+        latestAttentionAt: 4,
+      }),
+    ];
+    const items = buildProjectThreadGroups(
+      threads,
+      compareStandardThreads,
+      true,
+      true,
+      bothLifecycles,
+    );
+    expect(findNode(items, "hidden-fork")?.children).toMatchObject([
+      { kind: "thread", node: { thread: { id: "fork-child" } } },
+    ]);
+    expect(summarizeItems(items)).toHaveLength(1);
+  });
+
+  it("does not admit a hidden live row whose only shown ancestor is visible", () => {
+    const threads = [
+      createThread({
+        id: "visible-parent",
+        createdAt: 1,
+        latestAttentionAt: 9,
+      }),
+      createThread({
+        id: "hidden-live-child",
+        parentThreadId: "visible-parent",
+        isHidden: true,
+        createdAt: 2,
+        latestAttentionAt: 8,
+      }),
+    ];
+    expect(
+      selectSidebarVisibleThreads(threads, true, bothLifecycles).map(
+        (thread) => thread.id,
+      ),
+    ).toEqual(["visible-parent"]);
+  });
+
+  it("lists every row of the tree exactly once", () => {
+    const items = buildProjectThreadGroups(
+      snoozedTree(),
+      compareStandardThreads,
+      true,
+      true,
+      bothLifecycles,
+    );
+    const ids = getProjectThreadItemDescendants(items).map(
+      (thread) => thread.id,
+    );
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids.filter((id) => id === "archived-review")).toHaveLength(1);
+    expect(ids).toHaveLength(6);
+  });
+
+  it("keeps archived siblings in archive order around live snoozed siblings and runs live work first", () => {
+    const threads = [
+      createThread({
+        id: "parent",
+        isHidden: true,
+        createdAt: 1,
+        latestAttentionAt: 1,
+      }),
+      createThread({
+        id: "archived-300",
+        parentThreadId: "parent",
+        isHidden: true,
+        archivedAt: 300,
+        latestAttentionAt: 5,
+        experimental_statusChangedAt: 900,
+        createdAt: 2,
+      }),
+      createThread({
+        id: "archived-200",
+        parentThreadId: "parent",
+        isHidden: true,
+        archivedAt: 200,
+        latestAttentionAt: 5,
+        createdAt: 3,
+      }),
+      createThread({
+        id: "archived-100",
+        parentThreadId: "parent",
+        isHidden: true,
+        archivedAt: 100,
+        latestAttentionAt: 5,
+        createdAt: 4,
+      }),
+      createThread({
+        id: "live-attention-250",
+        parentThreadId: "parent",
+        isHidden: true,
+        latestAttentionAt: 250,
+        createdAt: 5,
+      }),
+      createThread({
+        id: "live-status-150",
+        parentThreadId: "parent",
+        isHidden: true,
+        latestAttentionAt: 10,
+        experimental_statusChangedAt: 150,
+        createdAt: 6,
+      }),
+      createThread({
+        id: "live-running",
+        parentThreadId: "parent",
+        isHidden: true,
+        status: "active",
+        latestAttentionAt: 1,
+        createdAt: 7,
+      }),
+    ];
+    const children = summarizeItems(
+      buildProjectThreadGroups(
+        threads,
+        compareStandardThreads,
+        true,
+        true,
+        bothLifecycles,
+      ),
+    );
+    expect(children).toEqual([
+      {
+        id: "parent",
+        children: [
+          "live-running",
+          "archived-300",
+          "live-attention-250",
+          "archived-200",
+          "live-status-150",
+          "archived-100",
+        ],
+      },
     ]);
   });
 });

@@ -36,7 +36,11 @@ import {
 import { useThreadActions } from "@/components/thread/ThreadActionsProvider";
 import { useRetiredSidebarEnvironmentPullRequest } from "./retired-sidebar-pull-request";
 import { useHosts } from "@/hooks/queries/host-queries";
-import { useArchivedThreads } from "@/hooks/queries/thread-queries";
+import {
+  useAllArchivedThreads,
+  useSidebarParentAnchors,
+  useSidebarSnoozedSubtrees,
+} from "@/hooks/queries/thread-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import {
   usePinThread,
@@ -45,6 +49,7 @@ import {
 } from "@/hooks/mutations/thread-state-mutations";
 import { useRouteNavigate } from "@/components/ui/app-route-anchor";
 import { toPluginSidebarThread } from "./plugin-sidebar-threads";
+import { getSidebarParentThreadId } from "./sidebar-parent-thread";
 import {
   useSidebarThreadEntries,
   useSidebarThreadEntriesStore,
@@ -60,6 +65,114 @@ const EMPTY_THREADS: readonly PluginSidebarThread[] = [];
 const EMPTY_PROJECTS: readonly PluginSidebarProject[] = [];
 const EMPTY_SECTIONS: readonly PluginSidebarSection[] = [];
 const EMPTY_HOST_NAMES: ReadonlyMap<string, string> = new Map();
+const EMPTY_ENTRY_MAP: ReadonlyMap<string, ThreadListEntry> = new Map();
+const EMPTY_PARENT_IDS: readonly string[] = [];
+
+function collectUnresolvedParentIds(
+  primary: ReadonlyMap<string, ThreadListEntry>,
+  knownInMemory: ReadonlyMap<string, ThreadListEntry>,
+): readonly string[] {
+  const unresolved = new Set<string>();
+  for (const thread of primary.values()) {
+    const visited = new Set<string>([thread.id]);
+    let parentId = getSidebarParentThreadId(thread);
+    while (parentId !== null) {
+      if (visited.has(parentId)) break;
+      visited.add(parentId);
+      const parent = knownInMemory.get(parentId);
+      if (parent === undefined) {
+        unresolved.add(parentId);
+        break;
+      }
+      parentId = getSidebarParentThreadId(parent);
+    }
+  }
+  if (unresolved.size === 0) return EMPTY_PARENT_IDS;
+  return [...unresolved].sort();
+}
+
+function holdsEveryThread(
+  threads: readonly ThreadListEntry[],
+  threadIds: readonly string[],
+): boolean {
+  const held = new Set(threads.map((thread) => thread.id));
+  return threadIds.every((threadId) => held.has(threadId));
+}
+
+function selectThreadsWithLiveAncestors(
+  primary: ReadonlyMap<string, ThreadListEntry>,
+  availableAncestors: ReadonlyMap<string, ThreadListEntry>,
+): Map<string, ThreadListEntry> {
+  const selected = new Map(primary);
+  for (const thread of primary.values()) {
+    const visited = new Set<string>([thread.id]);
+    let parentId = getSidebarParentThreadId(thread);
+    while (parentId !== null) {
+      if (visited.has(parentId)) break;
+      visited.add(parentId);
+      const parent = availableAncestors.get(parentId);
+      if (parent === undefined) break;
+      selected.set(parent.id, parent);
+      parentId = getSidebarParentThreadId(parent);
+    }
+  }
+  return selected;
+}
+
+function isSnoozedSubtreeSeedCandidate(
+  thread: ThreadListEntry,
+  primary: ReadonlyMap<string, ThreadListEntry>,
+): boolean {
+  return (
+    thread.visibility === "hidden" &&
+    (thread.archivedAt !== null || !primary.has(thread.id))
+  );
+}
+
+function collectSnoozedSubtreeSeedIds(
+  selected: ReadonlyMap<string, ThreadListEntry>,
+  primary: ReadonlyMap<string, ThreadListEntry>,
+): readonly string[] {
+  const seedIds: string[] = [];
+  for (const thread of selected.values()) {
+    if (!isSnoozedSubtreeSeedCandidate(thread, primary)) continue;
+    const parent =
+      thread.parentThreadId === null
+        ? undefined
+        : selected.get(thread.parentThreadId);
+    if (parent !== undefined && isSnoozedSubtreeSeedCandidate(parent, primary))
+      continue;
+    seedIds.push(thread.id);
+  }
+  if (seedIds.length === 0) return EMPTY_PARENT_IDS;
+  return seedIds.sort();
+}
+
+function appendSnoozedSubtrees(
+  selected: ReadonlyMap<string, ThreadListEntry>,
+  subtreeRows: readonly ThreadListEntry[],
+  knownInMemory: ReadonlyMap<string, ThreadListEntry>,
+): ReadonlyMap<string, ThreadListEntry> {
+  if (subtreeRows.length === 0) return selected;
+  const childrenByParentId = new Map<string, ThreadListEntry[]>();
+  for (const row of subtreeRows) {
+    const parentId = getSidebarParentThreadId(row);
+    if (parentId === null) continue;
+    const siblings = childrenByParentId.get(parentId);
+    if (siblings === undefined) childrenByParentId.set(parentId, [row]);
+    else siblings.push(row);
+  }
+  const result = new Map(selected);
+  const queue = [...selected.keys()];
+  for (let index = 0; index < queue.length; index += 1) {
+    for (const child of childrenByParentId.get(queue[index]!) ?? []) {
+      if (result.has(child.id)) continue;
+      result.set(child.id, knownInMemory.get(child.id) ?? child);
+      queue.push(child.id);
+    }
+  }
+  return result;
+}
 
 const hostNamesByHosts = new WeakMap<
   readonly Host[],
@@ -118,26 +231,114 @@ export function useSidebarThreads(
   const lifecycles = options?.experimental_lifecycles;
   const active = !lifecycles?.length || lifecycles.includes("active");
   const includeArchived = lifecycles?.includes("archived") ?? false;
-  const archived = useArchivedThreads({}, { enabled: includeArchived });
-  const fetchArchivedPage = archived.fetchNextPage;
-  const fetchNextPage = useCallback(async () => {
-    await fetchArchivedPage();
-  }, [fetchArchivedPage]);
+  const archived = useAllArchivedThreads({ enabled: includeArchived });
+  const fetchNextPage = useCallback(async () => {}, []);
+  const query = useSidebarNavigation();
+  const data = query.data;
+  const { data: hosts } = useHosts();
+  const hostNamesById = hostNamesFor(hosts);
+  const titleResources = useThreadTitleMentionResources();
+  const anchorSelection = useMemo(() => {
+    if (data === undefined) {
+      return {
+        knownInMemory: EMPTY_ENTRY_MAP,
+        primary: EMPTY_ENTRY_MAP,
+        unresolvedParentIds: EMPTY_PARENT_IDS,
+      };
+    }
+    const primary = new Map<string, ThreadListEntry>();
+    const knownInMemory = new Map<string, ThreadListEntry>();
+    if (includeArchived) {
+      for (const thread of archived.data ?? []) {
+        knownInMemory.set(thread.id, thread);
+        if (thread.archivedAt !== null) primary.set(thread.id, thread);
+      }
+    }
+    for (const project of [...data.projects, data.personalProject]) {
+      for (const thread of project.threads) {
+        knownInMemory.set(thread.id, thread);
+        if (active && thread.archivedAt === null) {
+          primary.set(thread.id, thread);
+        }
+      }
+    }
+    return {
+      knownInMemory,
+      primary,
+      unresolvedParentIds: collectUnresolvedParentIds(primary, knownInMemory),
+    };
+  }, [active, archived.data, data, includeArchived]);
+  const parentAnchors = useSidebarParentAnchors(
+    anchorSelection.unresolvedParentIds,
+    {
+      enabled:
+        data !== undefined &&
+        (!includeArchived || archived.data !== undefined) &&
+        anchorSelection.unresolvedParentIds.length > 0,
+    },
+  );
+  const anchorsPending =
+    includeArchived &&
+    archived.data !== undefined &&
+    anchorSelection.unresolvedParentIds.length > 0 &&
+    (parentAnchors.data === undefined ||
+      (parentAnchors.isPlaceholderData &&
+        !holdsEveryThread(
+          parentAnchors.data,
+          anchorSelection.unresolvedParentIds,
+        ))) &&
+    !parentAnchors.isLoadingError;
+  const selected = useMemo(() => {
+    if (data === undefined) return EMPTY_ENTRY_MAP;
+    const availableAncestors = new Map<string, ThreadListEntry>();
+    for (const thread of parentAnchors.data ?? []) {
+      availableAncestors.set(thread.id, thread);
+    }
+    for (const [id, thread] of anchorSelection.knownInMemory) {
+      availableAncestors.set(id, thread);
+    }
+    return selectThreadsWithLiveAncestors(
+      anchorSelection.primary,
+      availableAncestors,
+    );
+  }, [anchorSelection, data, parentAnchors.data]);
+  const showSnoozedSubtrees = includeArchived && active;
+  const snoozedSeedIds = useMemo(
+    () =>
+      showSnoozedSubtrees
+        ? collectSnoozedSubtreeSeedIds(selected, anchorSelection.primary)
+        : EMPTY_PARENT_IDS,
+    [anchorSelection.primary, selected, showSnoozedSubtrees],
+  );
+  const snoozedSubtreesEnabled =
+    data !== undefined &&
+    showSnoozedSubtrees &&
+    archived.data !== undefined &&
+    !anchorsPending &&
+    snoozedSeedIds.length > 0;
+  const snoozedSubtrees = useSidebarSnoozedSubtrees(snoozedSeedIds, {
+    enabled: snoozedSubtreesEnabled,
+  });
+  const subtreesPending =
+    snoozedSubtreesEnabled &&
+    snoozedSubtrees.data === undefined &&
+    !snoozedSubtrees.isLoadingError;
   const archiveState = useMemo<
     PluginSidebarThreadsState["experimental_archived"]
   >(
     () =>
       includeArchived
         ? {
-            status:
-              archived.data !== undefined
+            status: archived.isLoadingError
+              ? "error"
+              : archived.data !== undefined &&
+                  !anchorsPending &&
+                  !subtreesPending
                 ? "ready"
-                : archived.isLoadingError
-                  ? "error"
-                  : "loading",
-            hasNextPage: archived.hasNextPage,
-            isFetchingNextPage: archived.isFetchingNextPage,
-            isFetchNextPageError: archived.isFetchNextPageError,
+                : "loading",
+            hasNextPage: false,
+            isFetchingNextPage: false,
+            isFetchNextPageError: false,
             fetchNextPage,
           }
         : null,
@@ -145,17 +346,11 @@ export function useSidebarThreads(
       includeArchived,
       archived.data,
       archived.isLoadingError,
-      archived.hasNextPage,
-      archived.isFetchingNextPage,
-      archived.isFetchNextPageError,
+      anchorsPending,
+      subtreesPending,
       fetchNextPage,
     ],
   );
-  const query = useSidebarNavigation();
-  const data = query.data;
-  const { data: hosts } = useHosts();
-  const hostNamesById = hostNamesFor(hosts);
-  const titleResources = useThreadTitleMentionResources();
 
   return useMemo<PluginSidebarThreadsState>(() => {
     if (data === undefined) {
@@ -169,23 +364,22 @@ export function useSidebarThreads(
       };
     }
     const allProjects = [...data.projects, data.personalProject];
-    const selected = new Map<string, ThreadListEntry>();
-    if (includeArchived) {
-      for (const thread of archived.data?.pages.flat() ?? []) {
-        if (thread.archivedAt !== null) selected.set(thread.id, thread);
-      }
-    }
-    if (active) {
-      for (const project of allProjects) {
-        for (const thread of project.threads) {
-          if (thread.archivedAt === null) selected.set(thread.id, thread);
-        }
-      }
-    }
+    const shown = snoozedSubtreesEnabled
+      ? appendSnoozedSubtrees(
+          selected,
+          snoozedSubtrees.data ?? [],
+          anchorSelection.knownInMemory,
+        )
+      : selected;
     return {
       experimental_archived: archiveState,
-      status: !active && archiveState !== null ? archiveState.status : "ready",
-      threads: [...selected.values()].map((thread) =>
+      status:
+        !active && archiveState !== null
+          ? archiveState.status
+          : anchorsPending || subtreesPending
+            ? "loading"
+            : "ready",
+      threads: [...shown.values()].map((thread) =>
         toPluginSidebarThreadCached(thread, hostNamesById, titleResources),
       ),
       experimental_hosts: hosts ?? [],
@@ -205,9 +399,13 @@ export function useSidebarThreads(
     query.isError,
     titleResources,
     active,
-    includeArchived,
-    archived.data,
     archiveState,
+    anchorsPending,
+    subtreesPending,
+    anchorSelection.knownInMemory,
+    selected,
+    snoozedSubtreesEnabled,
+    snoozedSubtrees.data,
   ]);
 }
 

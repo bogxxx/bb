@@ -1,4 +1,5 @@
 import {
+  hashKey,
   InfiniteQueryObserver,
   QueryObserver,
   type QueryClient,
@@ -7,11 +8,13 @@ import {
 } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PendingInteraction, ThreadListEntry } from "@bb/domain";
-import type {
-  SidebarBootstrapResponse,
-  ThreadListResponse,
-  ThreadTimelineResponse,
-  ThreadWithIncludesResponse,
+import {
+  THREAD_DESCENDANTS_LIST_MAX_IDS,
+  THREAD_LIST_MAX_IDS,
+  type SidebarBootstrapResponse,
+  type ThreadListResponse,
+  type ThreadTimelineResponse,
+  type ThreadWithIncludesResponse,
 } from "@bb/server-contract";
 import { COMPACT_VIEWPORT_QUERY } from "@bb/shared-ui/hooks/use-compact-viewport";
 import { POINTER_COARSE_QUERY } from "@bb/shared-ui/hooks/use-pointer-coarse";
@@ -21,7 +24,10 @@ import { makeThreadListEntry } from "@bb/test-helpers/domain-fixtures";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { ARCHIVED_THREADS_PAGE_SIZE } from "./archived-threads-page-size";
 import {
+  isSidebarParentAnchorsQueryKey,
   sidebarNavigationQueryKey,
+  sidebarParentAnchorsQueryKey,
+  sidebarSnoozedSubtreesQueryKey,
   threadDetailBootstrapQueryKey,
   threadHostFilePreviewQueryKey,
   threadPendingInteractionsQueryKey,
@@ -35,7 +41,10 @@ import {
   toSidebarNavigationThreadSelection,
 } from "./sidebar-navigation-query";
 import {
+  allArchivedThreadsQueryOptions,
   archivedThreadsQueryOptions,
+  sidebarParentAnchorsQueryOptions,
+  sidebarSnoozedSubtreesQueryOptions,
   childThreadsFallbackQueryOptions,
   didThreadDetailBootstrapRefreshAfterMount,
   resolveSidebarDerivedThreadList,
@@ -89,6 +98,7 @@ vi.mock("@/lib/sdk", () => ({
       interactions: { list: vi.fn() },
       storageLocation: vi.fn(),
       timeline: vi.fn(),
+      experimental_listDescendants: vi.fn(),
     },
   },
 }));
@@ -532,6 +542,405 @@ describe("useArchivedThreads", () => {
       projectId: "proj_1",
       signal: expect.any(AbortSignal),
     });
+  });
+});
+
+describe("useAllArchivedThreads", () => {
+  it("does not fetch while disabled", async () => {
+    const { queryClient } = createQueryClientTestHarness();
+    const observer = new QueryObserver(
+      queryClient,
+      allArchivedThreadsQueryOptions({ enabled: false }),
+    );
+    unsubscribes.push(observer.subscribe(() => {}));
+    expect(sdk.threads.list).not.toHaveBeenCalled();
+    await queryClient.invalidateQueries();
+    expect(sdk.threads.list).not.toHaveBeenCalled();
+    expect(observer.getCurrentResult().fetchStatus).toBe("idle");
+  });
+
+  it("loads every archived thread in one unscoped request", async () => {
+    const { queryClient } = createQueryClientTestHarness();
+    unsubscribes.push(
+      new QueryObserver(
+        queryClient,
+        allArchivedThreadsQueryOptions({ enabled: true }),
+      ).subscribe(() => {}),
+    );
+
+    await vi.waitFor(() => {
+      expect(sdk.threads.list).toHaveBeenCalledTimes(1);
+    });
+    const args = vi.mocked(sdk.threads.list).mock.calls[0]?.[0];
+    expect(args).toEqual({
+      archived: true,
+      includeHidden: true,
+      signal: expect.any(AbortSignal),
+    });
+    expect(args).not.toHaveProperty("limit");
+    expect(args).not.toHaveProperty("offset");
+    expect(args).not.toHaveProperty("projectId");
+    expect(args).not.toHaveProperty("hostId");
+  });
+});
+
+describe("sidebarParentAnchorsQueryOptions", () => {
+  it("does not fetch when parent ids are empty", async () => {
+    const { queryClient } = createQueryClientTestHarness();
+    const observer = new QueryObserver(
+      queryClient,
+      sidebarParentAnchorsQueryOptions([]),
+    );
+    unsubscribes.push(observer.subscribe(() => {}));
+    expect(sdk.threads.list).not.toHaveBeenCalled();
+    await queryClient.invalidateQueries();
+    expect(sdk.threads.list).not.toHaveBeenCalled();
+    expect(observer.getCurrentResult().fetchStatus).toBe("idle");
+  });
+
+  it("requests hidden and archived ancestors with archived omitted", async () => {
+    const { queryClient } = createQueryClientTestHarness();
+    const parent = makeThreadListEntry({
+      id: "thr_parent",
+      visibility: "hidden",
+      archivedAt: 4,
+    });
+    vi.mocked(sdk.threads.list).mockResolvedValue([parent]);
+    const observer = new QueryObserver(
+      queryClient,
+      sidebarParentAnchorsQueryOptions([parent.id]),
+    );
+    unsubscribes.push(observer.subscribe(() => {}));
+
+    await vi.waitFor(() => {
+      expect(observer.getCurrentResult().data).toEqual([parent]);
+    });
+    const args = vi.mocked(sdk.threads.list).mock.calls[0]?.[0];
+    expect(args).toEqual({
+      threadIds: [parent.id],
+      includeHidden: true,
+      limit: THREAD_LIST_MAX_IDS,
+      signal: expect.any(AbortSignal),
+    });
+    expect(args).not.toHaveProperty("archived");
+  });
+
+  it("follows ancestor chains, stops on cycles, and skips missing parents", async () => {
+    const { queryClient } = createQueryClientTestHarness();
+    const threads = new Map<string, ReturnType<typeof makeThreadListEntry>>([
+      [
+        "thr_a",
+        makeThreadListEntry({
+          id: "thr_a",
+          parentThreadId: "thr_b",
+          visibility: "hidden",
+        }),
+      ],
+      [
+        "thr_b",
+        makeThreadListEntry({
+          id: "thr_b",
+          parentThreadId: "thr_a",
+          visibility: "hidden",
+        }),
+      ],
+      [
+        "thr_c",
+        makeThreadListEntry({
+          id: "thr_c",
+          parentThreadId: "thr_missing",
+          visibility: "hidden",
+        }),
+      ],
+    ]);
+    vi.mocked(sdk.threads.list).mockImplementation(async (args) => {
+      const ids = args?.threadIds ?? [];
+      return ids.flatMap((id) => {
+        const thread = threads.get(id);
+        return thread === undefined ? [] : [thread];
+      });
+    });
+
+    const cycle = new QueryObserver(
+      queryClient,
+      sidebarParentAnchorsQueryOptions(["thr_a"]),
+    );
+    unsubscribes.push(cycle.subscribe(() => {}));
+    await vi.waitFor(() => {
+      expect(
+        cycle
+          .getCurrentResult()
+          .data?.map((thread) => thread.id)
+          .sort(),
+      ).toEqual(["thr_a", "thr_b"]);
+    });
+    expect(sdk.threads.list).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(sdk.threads.list).mock.calls[0]?.[0]).toEqual({
+      threadIds: ["thr_a"],
+      includeHidden: true,
+      limit: THREAD_LIST_MAX_IDS,
+      signal: expect.any(AbortSignal),
+    });
+    expect(vi.mocked(sdk.threads.list).mock.calls[0]?.[0]).not.toHaveProperty(
+      "archived",
+    );
+    expect(vi.mocked(sdk.threads.list).mock.calls[1]?.[0]?.threadIds).toEqual([
+      "thr_b",
+    ]);
+
+    stopObserving();
+    vi.mocked(sdk.threads.list).mockClear();
+    const missing = new QueryObserver(
+      queryClient,
+      sidebarParentAnchorsQueryOptions(["thr_c"]),
+    );
+    unsubscribes.push(missing.subscribe(() => {}));
+    await vi.waitFor(() => {
+      expect(missing.getCurrentResult().data?.map((thread) => thread.id)).toEqual([
+        "thr_c",
+      ]);
+    });
+    expect(sdk.threads.list).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(sdk.threads.list).mock.calls[1]?.[0]?.threadIds).toEqual([
+      "thr_missing",
+    ]);
+  });
+
+  it("follows a fork hop to its source when the fork has no real parent", async () => {
+    const { queryClient } = createQueryClientTestHarness();
+    const fork = makeThreadListEntry({
+      id: "thr_fork",
+      parentThreadId: null,
+      originKind: "fork",
+      sourceThreadId: "thr_source",
+      visibility: "hidden",
+      archivedAt: 4,
+    });
+    const source = makeThreadListEntry({
+      id: "thr_source",
+      visibility: "hidden",
+      archivedAt: null,
+    });
+    const threads = new Map([
+      [fork.id, fork],
+      [source.id, source],
+    ]);
+    vi.mocked(sdk.threads.list).mockImplementation(async (args) => {
+      const ids = args?.threadIds ?? [];
+      return ids.flatMap((id) => {
+        const thread = threads.get(id);
+        return thread === undefined ? [] : [thread];
+      });
+    });
+    const observer = new QueryObserver(
+      queryClient,
+      sidebarParentAnchorsQueryOptions([fork.id]),
+    );
+    unsubscribes.push(observer.subscribe(() => {}));
+
+    await vi.waitFor(() => {
+      expect(
+        observer
+          .getCurrentResult()
+          .data?.map((thread) => thread.id)
+          .sort(),
+      ).toEqual(["thr_fork", "thr_source"]);
+    });
+    expect(sdk.threads.list).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(sdk.threads.list).mock.calls[1]?.[0]?.threadIds).toEqual([
+      "thr_source",
+    ]);
+  });
+
+  it("chunks parent ids at the list maximum", async () => {
+    const { queryClient } = createQueryClientTestHarness();
+    const parentIds = Array.from(
+      { length: THREAD_LIST_MAX_IDS + 1 },
+      (_, index) => `thr_${index}`,
+    );
+    const observer = new QueryObserver(
+      queryClient,
+      sidebarParentAnchorsQueryOptions(parentIds),
+    );
+    unsubscribes.push(observer.subscribe(() => {}));
+
+    await vi.waitFor(() => {
+      expect(sdk.threads.list).toHaveBeenCalledTimes(2);
+    });
+    expect(vi.mocked(sdk.threads.list).mock.calls[0]?.[0]?.threadIds).toEqual(
+      parentIds.slice(0, THREAD_LIST_MAX_IDS),
+    );
+    expect(vi.mocked(sdk.threads.list).mock.calls[1]?.[0]?.threadIds).toEqual(
+      parentIds.slice(THREAD_LIST_MAX_IDS),
+    );
+    expect(observer.getCurrentResult().data).toEqual([]);
+  });
+});
+
+describe("sidebarSnoozedSubtreesQueryOptions", () => {
+  function mockDescendants(descendantsBySeed: ReadonlyMap<string, string[]>) {
+    vi.mocked(sdk.threads.experimental_listDescendants).mockImplementation(
+      async (args) => ({
+        threads: args.threadIds.flatMap((threadId) => {
+          const descendantIds = descendantsBySeed.get(threadId);
+          return descendantIds === undefined
+            ? []
+            : [{ threadId, descendantIds }];
+        }),
+      }),
+    );
+  }
+
+  function mockListByIds() {
+    vi.mocked(sdk.threads.list).mockImplementation(async (args) =>
+      (args?.threadIds ?? []).map((id) =>
+        makeThreadListEntry({ id, visibility: "hidden", archivedAt: null }),
+      ),
+    );
+  }
+
+  it("shares the anchor key prefix without colliding with an anchor key", () => {
+    const key = sidebarSnoozedSubtreesQueryKey(["thr_seed"]);
+    expect(isSidebarParentAnchorsQueryKey(key)).toBe(true);
+    expect(hashKey(key)).not.toBe(
+      hashKey(sidebarParentAnchorsQueryKey(["thr_seed"])),
+    );
+  });
+
+  it("does not fetch when there are no seeds or the query is disabled", async () => {
+    const { queryClient } = createQueryClientTestHarness();
+    const empty = observe(queryClient, sidebarSnoozedSubtreesQueryOptions([]));
+    const disabled = observe(
+      queryClient,
+      sidebarSnoozedSubtreesQueryOptions(["thr_seed"], { enabled: false }),
+    );
+    await queryClient.invalidateQueries();
+    expect(sdk.threads.experimental_listDescendants).not.toHaveBeenCalled();
+    expect(sdk.threads.list).not.toHaveBeenCalled();
+    expect(empty.getCurrentResult().fetchStatus).toBe("idle");
+    expect(disabled.getCurrentResult().fetchStatus).toBe("idle");
+  });
+
+  it("requests live hidden descendants, then lists them as live rows", async () => {
+    const { queryClient } = createQueryClientTestHarness();
+    mockDescendants(
+      new Map([["thr_seed", ["thr_plan", "thr_review", "thr_grandchild"]]]),
+    );
+    mockListByIds();
+    const observer = observe(
+      queryClient,
+      sidebarSnoozedSubtreesQueryOptions(["thr_seed"]),
+    );
+
+    await vi.waitFor(() => {
+      expect(observer.getCurrentResult().data?.map((row) => row.id)).toEqual([
+        "thr_plan",
+        "thr_review",
+        "thr_grandchild",
+      ]);
+    });
+    expect(sdk.threads.experimental_listDescendants).toHaveBeenCalledTimes(1);
+    expect(
+      vi.mocked(sdk.threads.experimental_listDescendants).mock.calls[0]?.[0],
+    ).toEqual({
+      threadIds: ["thr_seed"],
+      includeHidden: true,
+      includeArchived: false,
+      signal: expect.any(AbortSignal),
+    });
+    expect(sdk.threads.list).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(sdk.threads.list).mock.calls[0]?.[0]).toEqual({
+      threadIds: ["thr_plan", "thr_review", "thr_grandchild"],
+      includeHidden: true,
+      archived: false,
+      limit: THREAD_LIST_MAX_IDS,
+      signal: expect.any(AbortSignal),
+    });
+  });
+
+  it("makes no list call when the seeds have no live descendants", async () => {
+    const { queryClient } = createQueryClientTestHarness();
+    mockDescendants(new Map([["thr_seed", []]]));
+    const observer = observe(
+      queryClient,
+      sidebarSnoozedSubtreesQueryOptions(["thr_seed"]),
+    );
+
+    await vi.waitFor(() => {
+      expect(observer.getCurrentResult().data).toEqual([]);
+    });
+    expect(sdk.threads.experimental_listDescendants).toHaveBeenCalledTimes(1);
+    expect(sdk.threads.list).not.toHaveBeenCalled();
+  });
+
+  it("chunks seeds and descendant ids at 200 without per-thread calls", async () => {
+    const { queryClient } = createQueryClientTestHarness();
+    const seedIds = Array.from(
+      { length: 250 },
+      (_, index) => `thr_seed_${index}`,
+    );
+    const uniqueIds = Array.from(
+      { length: 450 },
+      (_, index) => `thr_child_${index}`,
+    );
+    const descendantsBySeed = new Map<string, string[]>();
+    seedIds.forEach((seedId, index) => {
+      descendantsBySeed.set(seedId, [
+        uniqueIds[(index * 2) % uniqueIds.length]!,
+        uniqueIds[(index * 2 + 1) % uniqueIds.length]!,
+        uniqueIds[0]!,
+        seedIds[(index + 1) % seedIds.length]!,
+      ]);
+    });
+    mockDescendants(descendantsBySeed);
+    mockListByIds();
+    const observer = observe(
+      queryClient,
+      sidebarSnoozedSubtreesQueryOptions([...seedIds, seedIds[0]!]),
+    );
+
+    await vi.waitFor(() => {
+      expect(observer.getCurrentResult().data).toHaveLength(450);
+    });
+    const descendantCalls = vi
+      .mocked(sdk.threads.experimental_listDescendants)
+      .mock.calls.map(([args]) => args.threadIds);
+    expect(descendantCalls.map((ids) => ids.length)).toEqual([
+      THREAD_DESCENDANTS_LIST_MAX_IDS,
+      50,
+    ]);
+    expect(new Set(descendantCalls.flat()).size).toBe(250);
+    const listCalls = vi
+      .mocked(sdk.threads.list)
+      .mock.calls.map(([args]) => args?.threadIds ?? []);
+    expect(listCalls.map((ids) => ids.length)).toEqual([
+      THREAD_LIST_MAX_IDS,
+      THREAD_LIST_MAX_IDS,
+      50,
+    ]);
+    const listedIds = listCalls.flat();
+    expect(new Set(listedIds).size).toBe(listedIds.length);
+    expect(new Set(listedIds)).toEqual(new Set(uniqueIds));
+    expect(listedIds.some((id) => id.startsWith("thr_seed_"))).toBe(false);
+  });
+
+  it("forwards the abort signal to every request", async () => {
+    const { queryClient } = createQueryClientTestHarness();
+    mockDescendants(new Map([["thr_seed", ["thr_child"]]]));
+    mockListByIds();
+    const observer = observe(
+      queryClient,
+      sidebarSnoozedSubtreesQueryOptions(["thr_seed"]),
+    );
+
+    await vi.waitFor(() => {
+      expect(observer.getCurrentResult().data).toHaveLength(1);
+    });
+    const descendantSignal = vi.mocked(sdk.threads.experimental_listDescendants)
+      .mock.calls[0]?.[0].signal;
+    const listSignal = vi.mocked(sdk.threads.list).mock.calls[0]?.[0]?.signal;
+    expect(descendantSignal).toBeInstanceOf(AbortSignal);
+    expect(listSignal).toBe(descendantSignal);
   });
 });
 
