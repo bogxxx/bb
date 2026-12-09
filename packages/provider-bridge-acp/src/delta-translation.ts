@@ -57,6 +57,7 @@ import {
   type AcpInjectedTool,
 } from "./tool-classification.js";
 import { resolveAcpToolCallPath } from "./tool-call-operation.js";
+import { classifyAcpMcpPolicyWarning } from "./mcp-policy-warning.js";
 import { isJsonObject } from "./session/decode.js";
 import { acpVisibilityMetadata } from "./visibility.js";
 import {
@@ -736,16 +737,26 @@ export function createAcpDeltaTranslator(
         if (text === undefined) {
           return suppressedUnhandled(rawEvent);
         }
-        return [
-          closeThoughtStream(),
-          {
-            kind: "item.textDelta",
-            key: { channel: ASSISTANT_STREAM_KEY },
-            channel: "agentMessage",
-            text,
-            noTurnFallback: noTurnFallbackFor(rawEvent),
-          },
-        ];
+        const classified = classifyAcpMcpPolicyWarning(text);
+        if (classified.kind === "drop") {
+          return [];
+        }
+        const message: ThreadDelta = {
+          kind: "item.textDelta",
+          key: { channel: ASSISTANT_STREAM_KEY },
+          channel: "agentMessage",
+          text: classified.kind === "standalone" ? classified.text : text,
+          noTurnFallback: noTurnFallbackFor(rawEvent),
+        };
+        if (classified.kind === "standalone") {
+          return [
+            closeThoughtStream(),
+            closeAssistantStream(),
+            message,
+            closeAssistantStream(),
+          ];
+        }
+        return [closeThoughtStream(), message];
       }
 
       case "agent_thought_chunk": {

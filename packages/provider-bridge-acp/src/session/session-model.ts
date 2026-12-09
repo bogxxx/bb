@@ -1,3 +1,4 @@
+import { classifyAcpMcpPolicyWarning } from "../mcp-policy-warning.js";
 import {
   decodeAvailableCommands,
   decodeConfigOptions,
@@ -281,10 +282,27 @@ export function createAcpSessionModel(
     if (!block) {
       return unhandled("malformed", sessionUpdate, update);
     }
+    let contentBlock = block;
+    let isolateMessage = false;
+    if (
+      role === "agent" &&
+      block.type === "text" &&
+      typeof block["text"] === "string"
+    ) {
+      const classified = classifyAcpMcpPolicyWarning(block["text"]);
+      if (classified.kind === "drop") {
+        return [];
+      }
+      if (classified.kind === "standalone") {
+        contentBlock = { ...block, text: classified.text };
+        currentMessage = null;
+        isolateMessage = true;
+      }
+    }
     const activity = noteAgentActivity();
     const message = resolveMessage(role, readString(update, "messageId"));
-    message.content.push(block);
-    currentMessage = message;
+    message.content.push(contentBlock);
+    currentMessage = isolateMessage ? null : message;
     return [
       ...activity,
       {
@@ -294,7 +312,7 @@ export function createAcpSessionModel(
         messageId: message.messageId,
         role: message.role,
         idSource: message.idSource,
-        appended: [block],
+        appended: [contentBlock],
       },
     ];
   }

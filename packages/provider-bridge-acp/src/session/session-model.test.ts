@@ -73,6 +73,19 @@ describe("work state on a v1 connection", () => {
     expect(session.agentWorkSettled("end_turn")).toEqual([]);
   });
 
+  it("drops a bb-bridge-only policy warning without opening agent work", () => {
+    const session = model();
+    expect(
+      session.applySessionUpdate(
+        agentChunk(
+          "Warning: 1 MCP server was blocked by policy: 'bb-bridge'",
+        ),
+      ),
+    ).toEqual([]);
+    expect(session.snapshot().work.state).toBe("idle");
+    expect(session.snapshot().messages).toEqual([]);
+  });
+
   it("does not start agent work for bookkeeping updates while idle", () => {
     const session = model();
     const updates = [
@@ -189,6 +202,19 @@ describe("work state on a v2 connection", () => {
 });
 
 describe("messages", () => {
+  it("isolates a policy warning about another MCP server from the next chunk", () => {
+    const session = model();
+    const warning = "Warning: 1 MCP server was blocked by policy: 'other-mcp'";
+    session.applySessionUpdate(agentChunk(warning));
+    session.applySessionUpdate(agentChunk("Reading the referenced thread..."));
+    expect(
+      session.snapshot().messages.map((message) => message.content),
+    ).toEqual([
+      [{ type: "text", text: `${warning}\n` }],
+      [{ type: "text", text: "Reading the referenced thread..." }],
+    ]);
+  });
+
   it("groups chunks without ids into one message per run of a role", () => {
     const session = model();
     session.promptSubmitted();

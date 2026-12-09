@@ -15,11 +15,34 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 
 export const ACP_BRIDGE_MCP_SERVER_NAME = "bb-bridge";
+
+const COPILOT_ACP_COMMAND = /^copilot(?:-acp(?:-[a-z0-9-]+)?)?$/u;
+const GITHUB_COPILOT_PACKAGE = /^@github\/copilot(?:@|$)/u;
+const COMMAND_SCRIPT_EXTENSION = /\.(?:bat|cmd|exe|ps1|sh)$/u;
+
+export function shouldRegisterAcpBridgeMcpServer(agent: {
+  command: string;
+  args: readonly string[];
+}): boolean {
+  const command = basename(agent.command)
+    .toLowerCase()
+    .replace(COMMAND_SCRIPT_EXTENSION, "");
+  if (COPILOT_ACP_COMMAND.test(command)) {
+    return false;
+  }
+  if (
+    command === "npx" &&
+    agent.args.some((arg) => GITHUB_COPILOT_PACKAGE.test(arg))
+  ) {
+    return false;
+  }
+  return true;
+}
 
 const ENV_HOST = "BB_ACP_DYNAMIC_TOOL_HOST";
 const ENV_PORT = "BB_ACP_DYNAMIC_TOOL_PORT";

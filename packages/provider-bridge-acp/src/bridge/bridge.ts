@@ -146,6 +146,7 @@ import {
   type AcpPermissionOption,
   type AcpToolKind,
 } from "../wire.js";
+import { classifyAcpMcpPolicyWarning } from "../mcp-policy-warning.js";
 import {
   ACP_CORE_CLIENT_REQUEST_METHODS,
   AcpAgentResponseError,
@@ -186,6 +187,7 @@ import {
   buildAcpMcpServerConfig,
   dynamicToolBridgeRequestSchema,
   runAcpDynamicToolMcpServer,
+  shouldRegisterAcpBridgeMcpServer,
   type AcpMcpServerConfig,
 } from "./tool-proxy-mcp.js";
 import {
@@ -643,6 +645,9 @@ async function buildDynamicToolMcpServer(
 ): Promise<AcpMcpServerConfig | null> {
   const dynamicTools = params.dynamicTools ?? [];
   if (dynamicTools.length === 0) {
+    return null;
+  }
+  if (!shouldRegisterAcpBridgeMcpServer(params.agent)) {
     return null;
   }
   const bridge = await ensureDynamicToolBridge();
@@ -4011,8 +4016,18 @@ function applyLiveSessionUpdate(
     }
     const chunk = acpAgentMessageChunkUpdateSchema.safeParse(update);
     if (chunk.success) {
-      session.compactionAgentMessage +=
-        extractAcpContentText(chunk.data.content) ?? "";
+      const text = extractAcpContentText(chunk.data.content) ?? "";
+      const classified = classifyAcpMcpPolicyWarning(text);
+      if (classified.kind !== "drop") {
+        const piece = classified.kind === "standalone" ? classified.text : text;
+        const separator =
+          classified.kind === "standalone" &&
+          session.compactionAgentMessage.length > 0 &&
+          !session.compactionAgentMessage.endsWith("\n")
+            ? "\n"
+            : "";
+        session.compactionAgentMessage += separator + piece;
+      }
     }
   } else if (parsedCompaction.success) {
     if (session.awaitingLateCompactionReport) {

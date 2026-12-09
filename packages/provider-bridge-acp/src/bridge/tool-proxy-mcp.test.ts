@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildAcpMcpServerConfig,
+  shouldRegisterAcpBridgeMcpServer,
   type AcpMcpServerConfig,
 } from "./tool-proxy-mcp.js";
 
@@ -176,6 +177,30 @@ async function connectLikeOpenCode(
   cleanups.push(() => client.close());
   return client;
 }
+
+describe("shouldRegisterAcpBridgeMcpServer", () => {
+  it("skips GitHub Copilot ACP commands", () => {
+    const skipped = [
+      { command: "copilot-acp", args: [] },
+      { command: "copilot-acp-sopra", args: [] },
+      { command: "/usr/local/bin/copilot-acp", args: [] },
+      { command: "copilot-acp.cmd", args: [] },
+      { command: "copilot", args: [] },
+      { command: "npx", args: ["--yes", "@github/copilot"] },
+    ];
+    for (const agent of skipped) {
+      expect(shouldRegisterAcpBridgeMcpServer(agent)).toBe(false);
+    }
+  });
+
+  it("registers the bridge for other agents", () => {
+    for (const command of ["cursor-agent", "agy", "opencode", "grok", "node"]) {
+      expect(shouldRegisterAcpBridgeMcpServer({ command, args: [] })).toBe(
+        true,
+      );
+    }
+  });
+});
 
 describe("bb-bridge MCP server keeps long tool calls alive", () => {
   it("starts with tool definitions larger than the Linux environment entry limit and supports reconnect", async () => {

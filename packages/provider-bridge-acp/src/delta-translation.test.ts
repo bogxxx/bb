@@ -115,6 +115,27 @@ function completedItems(events: ThreadEvent[]) {
   );
 }
 
+function agentMessageTexts(events: ThreadEvent[]): string[] {
+  return completedItems(events).flatMap((item) =>
+    item.type === "agentMessage" ? [item.text] : [],
+  );
+}
+
+function messagesForChunks(chunks: string[]): string[] {
+  const harness = createHarness();
+  harness.translate(turnStartedEvent());
+  const events = chunks.flatMap((text) =>
+    harness.translate(
+      updateEvent({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text },
+      }),
+    ),
+  );
+  events.push(...harness.translate(turnCompletedEvent("end_turn")));
+  return agentMessageTexts(events);
+}
+
 describe("acp file change kinds", () => {
   function fileChangesFor(
     updates: Record<string, unknown>[],
@@ -260,6 +281,42 @@ describe("acp file change kinds", () => {
           : [],
       ),
     ).toEqual(["add", "update"]);
+  });
+});
+
+describe("acp MCP policy warnings", () => {
+  const reading = "Reading the referenced thread...";
+
+  it("drops a bb-bridge-only policy warning", () => {
+    expect(
+      messagesForChunks([
+        "Warning: 1 MCP server was blocked by policy: 'bb-bridge'",
+        reading,
+      ]),
+    ).toEqual([reading]);
+  });
+
+  it("keeps another server's policy warning as its own message", () => {
+    const warning = "Warning: 1 MCP server was blocked by policy: 'other-mcp'";
+    expect(messagesForChunks([warning, reading])).toEqual([
+      `${warning}\n`,
+      reading,
+    ]);
+  });
+
+  it("keeps a mixed policy warning that includes another server", () => {
+    const warning =
+      "Warning: 2 MCP servers were blocked by policy: 'bb-bridge', 'other-mcp'";
+    expect(messagesForChunks([warning, reading])).toEqual([
+      `${warning}\n`,
+      reading,
+    ]);
+  });
+
+  it("leaves ordinary assistant text that mentions bb-bridge unchanged", () => {
+    expect(
+      messagesForChunks(["The bb-bridge ", "server is registered."]),
+    ).toEqual(["The bb-bridge server is registered."]);
   });
 });
 

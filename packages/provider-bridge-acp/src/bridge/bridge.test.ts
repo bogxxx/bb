@@ -6,6 +6,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import type { ChildProcess } from "node:child_process";
@@ -2872,6 +2873,28 @@ describe("acp bridge", () => {
 
     expect(response.error?.message).toMatch(/exited \(code 7/u);
     expect(response.error?.data).toBeUndefined();
+  });
+
+  it("omits bb-bridge when the ACP command is GitHub Copilot", async () => {
+    chmodSync(FAKE_AGENT_PATH, 0o755);
+    const copilot = join(workspaceDir, "copilot-acp");
+    symlinkSync(FAKE_AGENT_PATH, copilot);
+    const requestLog = join(workspaceDir, "copilot-session-requests.jsonl");
+    await startThread({
+      agent: { command: copilot, args: [] },
+      envVars: { FAKE_ACP_REQUEST_LOG: requestLog },
+      dynamicTools: [
+        {
+          name: "update_environment_directory",
+          description: "Move this thread to another environment directory.",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ],
+    });
+    const sessionNew = loggedAcpRequests(requestLog).find(
+      (request) => request.method === "session/new",
+    );
+    expect(sessionNew?.params).toMatchObject({ mcpServers: [] });
   });
 
   it("forwards ACP dynamic tool calls through the runtime tool-call contract", async () => {
